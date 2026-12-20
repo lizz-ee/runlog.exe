@@ -15,18 +15,53 @@ EasyOCR is NOT used here — it stays in the alpha stats pipeline only.
 """
 
 import re
+import threading
 import time
 
-from PIL import Image, ImageStat
+from PIL import Image
+
+from ..game_profiles import get_game_profile
 
 # -- Windows OCR (winocr) -----------------------------------------------------
 
 try:
-    from winocr import recognize_pil_sync as _winocr_sync
+    from winocr import recognize_pil_sync as _legacy_winocr
+    from winrt.windows.globalization import Language
+    from winrt.windows.graphics.imaging import BitmapPixelFormat, SoftwareBitmap
+    from winrt.windows.media.ocr import OcrEngine
+    from winrt.windows.storage.streams import DataWriter
     _WINOCR_AVAILABLE = True
 except ImportError:
     _WINOCR_AVAILABLE = False
     print("[ocr] WARNING: winocr not available — install it: pip install winocr")
+
+
+_live_reader = threading.local()
+
+
+def _winocr_sync(img: Image.Image, lang: str) -> dict:
+    """Read live text and lines with one native recognizer per capture thread."""
+    if getattr(_live_reader, "legacy", False):
+        return _legacy_winocr(img, lang)
+    try:
+        if getattr(_live_reader, "language", None) != lang or _live_reader.engine is None:
+            _live_reader.engine = OcrEngine.try_create_from_language(Language(lang))
+            _live_reader.language = lang
+            if _live_reader.engine is None:
+                raise RuntimeError(f"Windows OCR language unavailable: {lang}")
+        rgba = img if img.mode == "RGBA" else img.convert("RGBA")
+        with DataWriter() as writer:
+            writer.write_bytes(rgba.tobytes())
+            buffer = writer.detach_buffer()
+        with SoftwareBitmap.create_copy_from_buffer(buffer, BitmapPixelFormat.RGBA8, *rgba.size) as bitmap:
+            result = _live_reader.engine.recognize_async(bitmap).get()
+            return {"text": result.text, "lines": [{"text": line.text} for line in result.lines]}
+    except AttributeError:
+        # Older WinRT projections may only expose the asynchronous interface.
+        _live_reader.legacy = True
+    except (OSError, RuntimeError):
+        _live_reader.engine = None
+    return _legacy_winocr(img, lang)
 
 # Minimum crop width before OCR — ensures text is large enough to read reliably.
 # At 1080p the lobby crop is ~650px wide; winocr struggles below ~800px.
@@ -50,7 +85,7 @@ def _log_ocr_text(label: str, text: str) -> None:
         _OCR_LOG_STATE[label] = (text, now)
 
 
-def _ocr_pil(img: Image.Image, label: str = "") -> str:
+def _ocr_pil(img: Image.Image, label: str = "", *, keep_lines: bool = False) -> str:
     """Run Windows OCR on a PIL image. Returns uppercase text. Safe from any thread."""
     if not _WINOCR_AVAILABLE:
         return ""
@@ -62,6 +97,11 @@ def _ocr_pil(img: Image.Image, label: str = "") -> str:
             img = img.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
         result = _winocr_sync(img, "en")
         text = (result.get("text") or "").upper().strip()
+        if keep_lines:
+            lines = [line["text"].upper().strip() for line in result.get("lines", [])
+                     if isinstance(line, dict) and line.get("text")]
+            if lines:
+                text = "\n".join(lines)
         if text and label:
             _log_ocr_text(label, text)
         return text
@@ -75,22 +115,22 @@ def _ocr_pil(img: Image.Image, label: str = "") -> str:
 # recorder. MUST stay in sync with OCR_REGIONS in backend/recorder/src/main.rs.
 
 # OCR.DEPLOY — center screen, deployment loading screen (map name + coordinates)
-DEPLOY_REGION = (0.35, 0.38, 0.65, 0.65)
+DEPLOY_REGION = tuple(get_game_profile()["regions"]["deploy"])
 
 # OCR.ENDGAME — upper center, //RUN_COMPLETE banner
-ENDGAME_REGION = (0.28, 0.12, 0.72, 0.22)
+ENDGAME_REGION = tuple(get_game_profile()["regions"]["endgame"])
 
 # OCR.LOBBY — bottom center, PREPARE/READY_UP buttons
-LOBBY_REGION = (0.33, 0.55, 0.67, 0.96)
+LOBBY_REGION = tuple(get_game_profile()["regions"]["lobby"])
 
 # OCR.CREW — collapsed SOLO/DUOS/TRIOS selector above the RUN button.
-CREW_REGION = (0.14, 0.50, 0.88, 0.70)
+CREW_REGION = tuple(get_game_profile()["regions"]["crew"])
 
 # OCR.KILLFEED — upper left, "[Player] eliminated [Target]" feed
-KILLFEED_REGION = (0.01, 0.15, 0.30, 0.38)
+KILLFEED_REGION = tuple(get_game_profile()["regions"]["killfeed"])
 
 # Known map names for deployment detection
-MAP_NAMES = ["PERIMETER", "OUTPOST", "DIRE MARSH", "CRYO ARCHIVE"]
+MAP_NAMES = [name.upper() for name in get_game_profile()["maps"]]
 
 
 def crew_size_from_text(text: str) -> int | None:
@@ -158,20 +198,148 @@ def detect_kill_feed(img: "Image.Image | None") -> list[str]:
     if img is None:
         return []
     try:
-        text = _ocr_pil(img, "")
-        if not text or "ELIMINAT" not in text:
+        text = _ocr_pil(img, "", keep_lines=True)
+        if not text or not re.search(r"\bELIMINATED\b", text):
             return []
-        return [ln.strip() for ln in text.splitlines() if "ELIMINAT" in ln and ln.strip()]
+        return [line.strip() for line in text.splitlines() if re.search(r".+\bELIMINATED\b.+", line)]
     except Exception as e:
         print(f"[ocr] Kill feed error: {e}")
         return []
 
 
-def _looks_like_run_complete(banner: Image.Image) -> bool:
-    """Detect the RUN_COMPLETE banner visually before trying OCR."""
-    mean_r, mean_g, mean_b = ImageStat.Stat(banner.convert("RGB")).mean[:3]
-    brightness = (mean_r + mean_g + mean_b) / 3
-    return brightness > 150 and mean_g > 180 and mean_g > mean_b * 1.2
+def _matches_anchor(text: str, phrases: list[str]) -> bool:
+    normalized = re.sub(r"[\s_/]+", " ", (text or "").upper()).strip()
+    return any(
+        re.search(r"\b" + re.escape(re.sub(r"[\s_/]+", " ", phrase.upper()).strip()) + r"\b", normalized)
+        for phrase in phrases
+    )
+
+
+def _banner_text(text: str) -> str:
+    return re.sub(r"[^A-Z0-9]+", " ", text.upper()).strip()
+
+
+def _banner_lines(text: str) -> set[str]:
+    # Wide type can be segmented into separate OCR lines within one tight crop.
+    return {_banner_text(line) for line in [*text.splitlines(), text] if line.strip()}
+
+
+def outcome_from_text(text: str) -> str | None:
+    """A result banner has its own line. A teammate's kill-feed sentence does not."""
+    lines = _banner_lines(text or "")
+    anchors = get_game_profile()["anchors"]
+    matches = []
+    for outcome, key in (("exfiltrated", "extracted"), ("eliminated", "eliminated")):
+        for phrase in anchors.get(key, []):
+            if _banner_text(phrase) in lines:
+                matches.append(outcome)
+                break
+    return matches[0] if len(matches) == 1 else None
+
+
+def _deployment_map(text: str, profile=None) -> str | None:
+    profile = profile or get_game_profile()
+    # The result banner also prints the map followed by "| RUN". WinOCR
+    # frequently renders the separator as a capital I.
+    outcomes = profile["anchors"].get("eliminated", []) + profile["anchors"].get("extracted", [])
+    if _matches_anchor(text, outcomes) or re.search(r"(?:\|\s*|\bI\s+)RUN\b", text):
+        return None
+    maps = [name.upper() for name in profile["maps"]]
+    matches = [name for name in maps if _matches_anchor(text, [name])]
+    if not matches and _matches_anchor(text, ["COLONY"]) and _matches_anchor(text, ["RESTRICTED"]):
+        # Some loading animations obscure the leading glyph. Require both
+        # access labels before accepting the remainder of a multiword title.
+        matches = [name for name in maps if " " in name and _matches_anchor(text, [name[1:]])]
+    return matches[0] if len(matches) == 1 else None
+
+
+def has_deployment_context(text: str, profile=None) -> bool:
+    profile = profile or get_game_profile()
+    contexts = profile["lifecycle_contexts"]
+    labels = contexts.get("deployment", [])
+    if sum(_matches_anchor(text, [label]) for label in labels) < 2:
+        return False
+    if _matches_anchor(text, profile["anchors"].get("complete", ["RUN COMPLETE"])):
+        return False
+    return sum(_matches_anchor(text, [label]) for label in contexts["report"]) < 2
+
+
+def _deployment_detection(text: str, *, require_context=False, profile=None) -> dict | None:
+    if not text:
+        return None
+    profile = profile or get_game_profile()
+    if require_context and not has_deployment_context(text, profile):
+        return None
+    name = _deployment_map(text, profile)
+    if not name:
+        return None
+    variant = ("Night" if "NIGHT" in text else "Day") if name == "DIRE MARSH" else None
+    return {"type": "deploy", "map_name": name, "map_variant": variant,
+            "is_ranked": "RANK" in text, "text": text}
+
+
+def detect_full_frame_state(img: Image.Image) -> dict | None:
+    """Conservative, position-independent fallback using one bounded Windows OCR pass."""
+    if not _WINOCR_AVAILABLE:
+        return None
+    try:
+        scale = min(1.0, 1920 / img.width, 1080 / img.height)
+        preview = img if scale == 1 else img.resize(
+            (max(1, round(img.width * scale)), max(1, round(img.height * scale))), Image.Resampling.LANCZOS)
+        result = _winocr_sync(preview, "en")
+        raw_lines = [line.get("text", "") for line in result.get("lines", []) if isinstance(line, dict)]
+        if not any(raw_lines):
+            raw_lines = (result.get("text") or "").splitlines()
+        normalize = lambda text: re.sub(r"[^A-Z0-9]+", " ", text.upper()).strip()
+        lines = {normalize(line) for line in raw_lines if line.strip()}
+        text = "\n".join(lines)
+        profile = get_game_profile()
+        anchors = profile["anchors"]
+        contexts = profile["lifecycle_contexts"]
+
+        def exact(key, defaults=()):
+            return next((line for alias in anchors.get(key, defaults)
+                         for line in lines if line == normalize(alias)), None)
+
+        def context_count(group):
+            return sum(_matches_anchor(text, [alias]) for alias in contexts[group])
+
+        candidates = {}
+        prepare = exact("prepare", ["PREPARE"])
+        ready = exact("ready_up", ["READY UP", "READYUP"])
+        if prepare and context_count("lobby") >= 2:
+            candidates["prepare"] = prepare
+        if ready and context_count("loadout") >= 1 and context_count("crew") >= 1:
+            candidates["ready_up"] = ready
+        complete = exact("complete", ["RUN COMPLETE"])
+        if complete:
+            candidates["endgame"] = complete
+        for alias in anchors.get("in_run", []):
+            # Explicit HUD words may carry a numeric prefix/suffix; a clock alone is insufficient.
+            expression = r"(?:\d+(?: \d+)? )?" + re.escape(normalize(alias)) + r"(?: \d+(?: \d+)?)?"
+            hit = next((line for line in lines if re.fullmatch(expression, line)), None)
+            if hit:
+                candidates["in_run"] = hit
+        if context_count("report") >= 2:
+            for state, key in (("exfiltrated", "extracted"), ("eliminated", "eliminated")):
+                hit = exact(key)
+                if hit:
+                    candidates[state] = hit
+        deployment = _deployment_detection("\n".join(raw_lines).upper(), require_context=True, profile=profile)
+        if deployment:
+            candidates["deploy"] = deployment["map_name"]
+        if len(candidates) != 1:
+            return None
+        state, anchor = next(iter(candidates.items()))
+        if state == "deploy":
+            labels = [v for v in contexts["deployment"] if _matches_anchor(text, [v])]
+            deployment.update(text=" ".join([anchor, *labels]), method="full_frame_anchor")
+            return deployment
+        # Retain the matched anchor only, rather than unrelated full-window OCR text.
+        return {"type": state, "map_name": None, "text": anchor, "method": "full_frame_anchor"}
+    except Exception as error:
+        print(f"[ocr] Full-frame fallback unavailable: {error}")
+        return None
 
 
 def detect_game_state(regions: "dict[str, Image.Image]", scan_mode: str = "lobby") -> dict | None:
@@ -189,48 +357,36 @@ def detect_game_state(regions: "dict[str, Image.Image]", scan_mode: str = "lobby
         if scan_mode == "deploy":
             img = regions.get("deploy")
             text = _ocr_pil(img, "DEPLOY") if img else ""
-            if text:
-                for map_name in MAP_NAMES:
-                    if map_name in text:
-                        is_ranked = "RANKED" in text or "RANK" in text
-                        map_variant = None
-                        if map_name == "DIRE MARSH":
-                            # The night contract/deployment label is explicit
-                            # ("DIRE MARSH (NIGHT)"). Plain DIRE MARSH is Day.
-                            map_variant = "Night" if "NIGHT" in text else "Day"
-                        return {"type": "deploy", "map_name": map_name,
-                                "map_variant": map_variant,
-                                "is_ranked": is_ranked, "text": text}
-            return None
+            return _deployment_detection(text)
 
         if scan_mode == "postgame":
             img = regions.get("deploy")
-            text = _ocr_pil(img, "POSTGAME") if img else ""
+            text = _ocr_pil(img, "POSTGAME", keep_lines=True) if img else ""
             if text:
-                if "EXFILTRAT" in text:
-                    return {"type": "exfiltrated", "map_name": None, "text": text}
-                if "ELIMINATED" in text or "ELIMINAT" in text:
-                    return {"type": "eliminated", "map_name": None, "text": text}
+                outcome = outcome_from_text(text)
+                if outcome:
+                    return {"type": outcome, "map_name": None, "text": text}
+                return _deployment_detection(text, require_context=True)
             return None
 
         if scan_mode == "endgame":
             banner = regions.get("endgame")
-            if banner is not None and _looks_like_run_complete(banner):
-                return {"type": "endgame", "map_name": None, "text": "VISUAL_RUN_COMPLETE"}
-
-            text = _ocr_pil(banner, "ENDGAME") if banner else ""
-            if text and "RUN" in text and "COMPLETE" in text:
+            text = _ocr_pil(banner, "ENDGAME", keep_lines=True) if banner else ""
+            # The wide title can be segmented into two lines by Windows OCR.
+            # In either representation the banner is a standalone phrase.
+            banner_lines = _banner_lines(text)
+            aliases = get_game_profile()["anchors"].get("complete", ["RUN COMPLETE"])
+            if any(_banner_text(alias) in banner_lines for alias in aliases):
                 return {"type": "endgame", "map_name": None, "text": text}
             # RUN_COMPLETE banner is brief (~2s) and can be missed at the staged
             # sampling interval. Fall back to checking the center region for
             # ELIMINATED/EXFILTRATED directly.
             center = regions.get("deploy")
-            text2 = _ocr_pil(center, "ENDGAME_CENTER") if center else ""
+            text2 = _ocr_pil(center, "ENDGAME_CENTER", keep_lines=True) if center else ""
             if text2:
-                if "EXFILTRAT" in text2:
-                    return {"type": "exfiltrated", "map_name": None, "text": text2}
-                if "ELIMINATED" in text2 or "ELIMINAT" in text2:
-                    return {"type": "eliminated", "map_name": None, "text": text2}
+                outcome = outcome_from_text(text2)
+                if outcome:
+                    return {"type": outcome, "map_name": None, "text": text2}
             return None
 
         # 'lobby' — scan LOBBY region
@@ -243,25 +399,17 @@ def detect_game_state(regions: "dict[str, Image.Image]", scan_mode: str = "lobby
             has_run_timer = bool(
                 re.search(r"\b(?:[0-2]?\d)\s*[:;]\s*[0-5]\d\b", hud_text)
             )
-            has_run_hud_phrase = any(
-                phrase in hud_text
-                for phrase in (
-                    "EXFILS LOADING",
-                    "MINUTES REMAIN",
-                    "SIGNAL JAMMED",
-                    "REINFORCEMENTS INCOMING",
-                )
-            )
+            has_run_hud_phrase = _matches_anchor(hud_text, get_game_profile()["anchors"].get("in_run", []))
             if has_run_timer or has_run_hud_phrase:
                 return {"type": "in_run", "map_name": None, "text": hud_text}
 
         img = regions.get("lobby")
-        text = _ocr_pil(img, "LOBBY") if img else ""
+        text = _ocr_pil(img, "LOBBY", keep_lines=True) if img else ""
         if text:
-            if "EXFILTRAT" in text:
-                return {"type": "exfiltrated", "map_name": None, "text": text}
-            if "ELIMINATED" in text or "ELIMINAT" in text:
-                return {"type": "eliminated", "map_name": None, "text": text}
+            outcome = outcome_from_text(text)
+            if outcome:
+                return {"type": outcome, "map_name": None, "text": text}
+            text = " ".join(text.split())
             # Late attach: RunLog may launch after the short deployment/map
             # title has already disappeared. These phrases are combat-HUD
             # signals, not lobby controls, and let capture begin for the
@@ -282,6 +430,11 @@ def detect_game_state(regions: "dict[str, Image.Image]", scan_mode: str = "lobby
             if "SEARCHING" in text:
                 return {"type": "searching", "map_name": None, "text": text}
 
+        # The previous run can finish after the short matchmaking controls
+        # have left the screen. A map alone also appears in menus and reports.
+        center = regions.get("deploy")
+        if center is not None:
+            return _deployment_detection(_ocr_pil(center, "LOBBY_DEPLOY"), require_context=True)
         return None
 
     except Exception as e:

@@ -330,6 +330,7 @@ dependencies = [
  "rayon",
  "thiserror",
  "windows",
+ "windows-core",
  "windows-future",
 ]
 

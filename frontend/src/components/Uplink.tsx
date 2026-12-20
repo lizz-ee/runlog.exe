@@ -1,29 +1,31 @@
 import { useEffect, useState, useRef, useCallback } from 'react'
-import axios from 'axios'
-import { apiBase } from '../lib/api'
+import { api, apiBase, apiAuthHeaders } from '../lib/api'
 import { useStore } from '../lib/store'
+import { readTextEvents } from '../lib/sse'
 import { XAxis, YAxis, Tooltip, CartesianGrid, ResponsiveContainer, Area, AreaChart } from 'recharts'
 
 interface SessionSummary {
   session_id: number
   session_code?: string
+  briefing_revision: string
   date: string | null
   run_count: number
-  survived?: number
-  survival_rate?: number
-  total_runner_kills?: number
-  total_pve_kills?: number
-  total_deaths?: number
-  total_revives?: number
-  total_loot?: number
-  total_time_minutes?: number
-  avg_runner_kills_per_run?: number
-  avg_pve_kills_per_run?: number
+  known_outcomes?: number
+  survived?: number | null
+  survival_rate?: number | null
+  total_runner_kills?: number | null
+  total_pve_kills?: number | null
+  total_deaths?: number | null
+  total_revives?: number | null
+  total_loot?: number | null
+  total_time_minutes?: number | null
+  avg_runner_kills_per_run?: number | null
+  avg_pve_kills_per_run?: number | null
 }
 
 interface TrendPoint {
   label: string
-  value: number
+  value: number | null
   run_count?: number
   date?: string
 }
@@ -40,59 +42,67 @@ const CRT_VIGNETTE = {
 }
 export default function Uplink() {
   const [summary, setSummary] = useState<SessionSummary | null>(null)
-  const { uplinkMessages: messages, setUplinkMessages: setMessages, uplinkBriefing: briefing, setUplinkBriefing: setBriefing, captureStatus } = useStore()
+  const messages = useStore(state => state.uplinkMessages)
+  const briefing = useStore(state => state.uplinkBriefing)
+  const { setUplinkMessages: setMessages, setUplinkBriefing: setBriefing } = useStore.getState()
   const [briefingLoading, setBriefingLoading] = useState(false)
   const [survivalTrend, setSurvivalTrend] = useState<TrendPoint[]>([])
   const [lootTrend, setLootTrend] = useState<TrendPoint[]>([])
   const [killsTrend, setKillsTrend] = useState<TrendPoint[]>([])
   const [input, setInput] = useState('')
   const [streaming, setStreaming] = useState(false)
-  const [, setTotalRuns] = useState(0)
   const chatRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
-  const briefingRunCount = useRef(0)
+  const chatController = useRef<AbortController | null>(null)
 
-  const lastRunId = captureStatus?.last_result?.run_id
-  const doneCount = captureStatus?.processing_items?.filter(i => i.status === 'done').length ?? 0
+  useEffect(() => () => chatController.current?.abort(), [])
 
-  useEffect(() => {
-    axios.get(`${apiBase}/api/uplink/session-summary`).then(({ data }) => setSummary(data)).catch((e) => console.error('[Uplink] fetch session summary failed:', e))
-    axios.get(`${apiBase}/api/uplink/trends?stat=survival&range=all&group_by=session`).then(({ data }) => setSurvivalTrend(data)).catch((e) => console.error('[Uplink] fetch survival trend failed:', e))
-    axios.get(`${apiBase}/api/uplink/trends?stat=loot&range=all&group_by=session`).then(({ data }) => setLootTrend(data)).catch((e) => console.error('[Uplink] fetch loot trend failed:', e))
-    axios.get(`${apiBase}/api/uplink/trends?stat=runner_kills&range=all&group_by=session`).then(({ data }) => setKillsTrend(data)).catch((e) => console.error('[Uplink] fetch kills trend failed:', e))
-    axios.get(`${apiBase}/api/runs/recent`).then(({ data }) => setTotalRuns(data.length)).catch((e) => console.error('[Uplink] fetch recent runs failed:', e))
-  }, [lastRunId, doneCount])
+  const careerStats = useStore(state => state.stats)
 
   useEffect(() => {
-    const currentRuns = summary?.run_count ?? 0
-    if (briefingLoading) return
-    if (briefing && currentRuns === briefingRunCount.current) return
-    briefingRunCount.current = currentRuns
-    if (currentRuns === 0 && briefing) return
+    const controller = new AbortController()
+    const load = <T,>(route: string, update: (data: T) => void) => {
+      api.get<T>(route, { signal: controller.signal }).then(({ data }) => {
+        if (!controller.signal.aborted) update(data)
+      }).catch(error => { if (!controller.signal.aborted) console.error('[Uplink] fetch failed:', route, error) })
+    }
+    load<SessionSummary>('/uplink/session-summary', setSummary)
+    load<TrendPoint[]>('/uplink/trends?stat=survival&range=all&group_by=session', setSurvivalTrend)
+    load<TrendPoint[]>('/uplink/trends?stat=loot&range=all&group_by=session', setLootTrend)
+    load<TrendPoint[]>('/uplink/trends?stat=runner_kills&range=all&group_by=session', setKillsTrend)
+    return () => controller.abort()
+  }, [careerStats])
+
+  useEffect(() => {
+    if (!summary || summary.briefing_revision === useStore.getState().uplinkBriefingRevision) return
+    if (!summary.run_count) {
+      setBriefing('No runs processed this session. Complete a run to activate briefing, Runner.', summary.briefing_revision)
+      setBriefingLoading(false)
+      return
+    }
     setBriefingLoading(true)
     setBriefing(null)
 
-    fetch(`${apiBase}/api/uplink/briefing`, { method: 'POST' })
+    const controller = new AbortController()
+    fetch(`${apiBase}/api/uplink/briefing`, { method: 'POST', headers: apiAuthHeaders(), signal: controller.signal })
       .then(async (response) => {
-        const reader = response.body?.getReader()
-        if (!reader) return
-        const decoder = new TextDecoder()
         let fullText = ''
-        while (true) {
-          const { done, value } = await reader.read()
-          if (done) break
-          const chunk = decoder.decode(value)
-          for (const line of chunk.split('\n')) {
-            if (line.startsWith('data: ')) {
-              const payload = line.slice(6)
-              if (payload === '[DONE]') continue
-              try { fullText += JSON.parse(payload).text || ''; setBriefing(fullText) } catch {}
-            }
-          }
+        await readTextEvents(response, text => {
+          fullText += text
+          if (!controller.signal.aborted) setBriefing(fullText)
+        })
+        if (!controller.signal.aborted && fullText) {
+          setBriefing(fullText, response.headers.get('X-RunLog-Briefing-Revision') ?? undefined)
         }
-        setBriefingLoading(false)
-      }).catch(() => setBriefingLoading(false))
-  }, [summary?.run_count])
+      }).catch(error => {
+        if (!controller.signal.aborted) {
+          setBriefing(`Briefing unavailable — ${error instanceof Error ? error.message : 'connection failed'}`)
+        }
+      }).finally(() => {
+        if (!controller.signal.aborted) setBriefingLoading(false)
+      })
+    return () => controller.abort()
+  }, [summary?.briefing_revision])
 
   const sendMessage = useCallback(async () => {
     if (!input.trim() || streaming) return
@@ -103,31 +113,30 @@ export default function Uplink() {
     const newMessages = [...currentMessages, { role: 'user' as const, content: userMsg }]
     setMessages(newMessages)
     setStreaming(true)
+    const controller = new AbortController()
+    chatController.current = controller
     try {
       const response = await fetch(`${apiBase}/api/uplink/chat`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { ...apiAuthHeaders(), 'Content-Type': 'application/json' },
         body: JSON.stringify({ message: userMsg, history: currentMessages.map(m => ({ role: m.role, content: m.content })) }),
+        signal: controller.signal,
       })
-      const reader = response.body?.getReader()
-      if (!reader) return
-      const decoder = new TextDecoder()
       let aiText = ''
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-        const chunk = decoder.decode(value)
-        for (const line of chunk.split('\n')) {
-          if (line.startsWith('data: ')) {
-            const payload = line.slice(6)
-            if (payload === '[DONE]') continue
-            try { aiText += JSON.parse(payload).text || ''; setMessages([...newMessages, { role: 'assistant', content: aiText }]) } catch {}
-          }
-        }
+      await readTextEvents(response, text => {
+        aiText += text
+        if (!controller.signal.aborted) setMessages([...newMessages, { role: 'assistant', content: aiText }])
+      })
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        setMessages([...newMessages, { role: 'assistant', content: `SIGNAL LOST — ${error instanceof Error ? error.message : 'connection failed'}` }])
       }
-    } catch { setMessages([...newMessages, { role: 'assistant', content: 'SIGNAL LOST — RECONNECTING...' }]) }
-    setStreaming(false)
-    setTimeout(() => inputRef.current?.focus(), 50)
+    } finally {
+      if (!controller.signal.aborted) {
+        setStreaming(false)
+        setTimeout(() => inputRef.current?.focus(), 50)
+      }
+    }
   }, [input, streaming])
 
   useEffect(() => { chatRef.current && (chatRef.current.scrollTop = chatRef.current.scrollHeight) }, [messages])
@@ -158,12 +167,13 @@ export default function Uplink() {
               {hasSessionData ? (
                 <>
                   <HexStat label="RUNS" value={String(summary!.run_count)} sub="SESSION" />
-                  <HexStat label="SURV%" value={`${summary!.survival_rate ?? 0}%`} sub={`${summary!.survived ?? 0}/${summary!.run_count}`}
-                    color={(summary!.survival_rate ?? 0) >= 50 ? '#c8ff00' : '#ff4444'} />
-                  <HexStat label="PVE" value={String(summary!.total_pve_kills ?? 0)} sub={`${summary!.avg_pve_kills_per_run ?? 0}/RUN`} />
-                  <HexStat label="R.KILL" value={String(summary!.total_runner_kills ?? 0)} sub={`${summary!.avg_runner_kills_per_run ?? 0}/RUN`} />
-                  <HexStat label="REVIVE" value={String(summary!.total_revives ?? 0)} sub="CREW" color="#c8ff00" />
-                  <HexStat label="LOOT" value={`$${(summary!.total_loot ?? 0).toLocaleString()}`} sub="EXTRACTED" color="#ffcc00" />
+                  <HexStat label="SURV%" value={summary.survival_rate == null ? '—' : `${summary.survival_rate}%`}
+                    sub={summary.known_outcomes ? `${summary.survived}/${summary.known_outcomes} CONFIRMED` : 'UNCONFIRMED'}
+                    color={summary.survival_rate == null ? undefined : summary.survival_rate >= 50 ? '#c8ff00' : '#ff4444'} />
+                  <HexStat label="PVE" value={String(summary.total_pve_kills ?? '—')} sub={`${summary.avg_pve_kills_per_run ?? '—'}/RUN`} />
+                  <HexStat label="R.KILL" value={String(summary.total_runner_kills ?? '—')} sub={`${summary.avg_runner_kills_per_run ?? '—'}/RUN`} />
+                  <HexStat label="REVIVE" value={String(summary.total_revives ?? '—')} sub="CREW" color="#c8ff00" />
+                  <HexStat label="LOOT" value={summary.total_loot == null ? '—' : `$${summary.total_loot.toLocaleString()}`} sub="LOOT VALUE" color="#ffcc00" />
                 </>
               ) : (
                 <>
@@ -224,7 +234,7 @@ export default function Uplink() {
 
           {/* ─── TREND CHARTS — oscilloscope style ─── */}
           <TrendPanel title="TRENDS // SURVIVAL.RATE" data={survivalTrend} domain={[0, 100]} suffix="%" />
-          <TrendPanel title="TRENDS // LOOT.EXTRACTED" data={lootTrend} prefix="$" />
+          <TrendPanel title="TRENDS // LOOT.VALUE" data={lootTrend} prefix="$" />
           <TrendPanel title="TRENDS // RUNNER.ELIMINATIONS" data={killsTrend} />
         </div>
 
@@ -343,7 +353,8 @@ function HexStat({ label, value, sub, color }: { label: string; value: string; s
 function TrendPanel({ title, data, domain, suffix, prefix }: {
   title: string; data: TrendPoint[]; domain?: [number, number]; suffix?: string; prefix?: string
 }) {
-  const hasData = data.length > 1
+  const observed = data.filter(point => point.value != null).length
+  const hasData = observed > 0
   return (
     <div>
       {/* Header outside card — like PIPELINE.STATUS in detect.exe */}
@@ -351,7 +362,7 @@ function TrendPanel({ title, data, domain, suffix, prefix }: {
         <span className="label-tag text-m-text-muted">{title}</span>
         {hasData && (
           <span className="text-[7px] font-mono text-m-text-muted/40 tracking-wider">
-            {data.length} DATAPOINTS
+            {observed} {observed === 1 ? 'DATAPOINT' : 'DATAPOINTS'}
           </span>
         )}
       </div>

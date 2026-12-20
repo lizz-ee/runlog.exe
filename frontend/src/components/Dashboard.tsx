@@ -8,14 +8,17 @@ import { formatDuration } from '../lib/utils'
 import type { Clip } from '../lib/types'
 
 export default function Dashboard() {
-  const { stats, runs, setStats, setRuns, setView, refreshUnviewed, captureStatus } = useStore()
+  const stats = useStore(state => state.stats)
+  const runs = useStore(state => state.runs)
+  const unviewedCount = useStore(state => state.unviewedCount)
+  const { setStats, setRuns, setView, refreshUnviewed } = useStore.getState()
   const [clips, setClipsState] = useState<Clip[]>([])
   const [expanded, setExpanded] = useState<Set<number>>(new Set())
   const [vaultData, setVaultData] = useState<{ value: number }[]>([])
 
   // Refresh triggers: new run (P1) or processing item completes (P2)
-  const lastRunId = captureStatus?.last_result?.run_id
-  const doneCount = captureStatus?.processing_items?.filter(i => i.status === 'done').length ?? 0
+  const lastRunId = useStore(state => state.captureStatus?.last_result?.run_id)
+  const doneCount = useStore(state => state.captureStatus?.processing_items?.filter(i => i.status === 'done').length ?? 0)
 
   useEffect(() => {
     getOverviewStats().then(setStats)
@@ -32,26 +35,24 @@ export default function Dashboard() {
     e.stopPropagation()
     try {
       const result = await toggleFavorite(runId)
-      setRuns(runs.map(r => r.id === runId ? { ...r, is_favorite: result.is_favorite } : r))
+      useStore.setState(state => ({ runs: state.runs.map(r => r.id === runId ? { ...r, is_favorite: result.is_favorite } : r) }))
     } catch (e) { console.error('[Dashboard] toggle favorite failed:', e) }
   }
 
   const toggleExpand = (runId: number) => {
+    const markViewed = !expanded.has(runId) && runs.some(r => r.id === runId && !r.viewed)
     setExpanded(prev => {
       const next = new Set(prev)
       if (next.has(runId)) next.delete(runId)
-      else {
-        next.add(runId)
-        const run = runs.find(r => r.id === runId)
-        if (run && !run.viewed) {
-          markRunViewed(runId).then(() => {
-            setRuns(runs.map(r => r.id === runId ? { ...r, viewed: true } : r))
-            refreshUnviewed()
-          }).catch((e) => console.error('[Dashboard] mark run viewed failed:', e))
-        }
-      }
+      else next.add(runId)
       return next
     })
+    if (markViewed) {
+      markRunViewed(runId).then(() => {
+        useStore.setState(state => ({ runs: state.runs.map(r => r.id === runId ? { ...r, viewed: true } : r) }))
+        void refreshUnviewed()
+      }).catch(error => console.error('[Dashboard] mark run viewed failed:', error))
+    }
   }
 
   return (
@@ -70,11 +71,11 @@ export default function Dashboard() {
       {/* Core Stats — hero numbers */}
       <div className="grid grid-cols-4 gap-[1px] bg-m-border">
         <StatBlock label="TOTAL RUNS" value={String(stats?.total_runs ?? 0)} accent />
-        <StatBlock label="SURVIVAL RATE" value={`${stats?.survival_rate ?? 0}%`}
-          color={(stats?.survival_rate ?? 0) >= 50 ? 'green' : 'red'} />
-        <StatBlock label="K/D" value={stats?.kd_ratio?.toFixed(2) ?? '0.00'}
-          color={(stats?.kd_ratio ?? 0) >= 1 ? 'green' : 'red'} />
-        <StatBlock label="TOTAL TIME" value={formatDuration(stats?.total_time_seconds ?? 0)} color="cyan" />
+        <StatBlock label="SURVIVAL RATE" value={stats?.known_outcomes ? `${stats.survival_rate}%` : '—'}
+          color={stats?.known_outcomes ? (stats.survival_rate >= 50 ? 'green' : 'red') : undefined} />
+        <StatBlock label="K/D" value={stats?.known_kd_samples ? stats.kd_ratio.toFixed(2) : '—'}
+          color={stats?.known_kd_samples ? (stats.kd_ratio >= 1 ? 'green' : 'red') : undefined} />
+        <StatBlock label="TOTAL TIME" value={stats?.known_time ? formatDuration(stats.total_time_seconds) : '—'} color={stats?.known_time ? 'cyan' : undefined} />
       </div>
 
       {/* Detail columns */}
@@ -98,10 +99,10 @@ export default function Dashboard() {
             <p className="label-tag text-m-green">ECONOMY</p>
           </div>
           <div className="divide-y divide-m-border">
-            <ColStat label="TOTAL LOOT" value={`$${(stats?.total_loot_value ?? 0).toLocaleString()}`} color="yellow" />
-            <ColStat label="AVG LOOT/RUN" value={`$${stats?.avg_loot_per_run?.toFixed(0) ?? '0'}`} color="yellow" />
-            <ColStat label="BEST RUN" value={runs.length > 0 ? `$${Math.max(...runs.map(r => r.loot_value_total)).toLocaleString()}` : '—'} color="yellow" />
-            <ColStat label="WORST RUN" value={runs.length > 0 ? `$${Math.min(...runs.map(r => r.loot_value_total)).toLocaleString()}` : '—'} color="red" />
+            <ColStat label="TOTAL LOOT" value={stats?.known_loot ? `$${stats.total_loot_value.toLocaleString()}` : '—'} color={stats?.known_loot ? 'yellow' : undefined} />
+            <ColStat label="AVG LOOT/RUN" value={stats?.known_loot ? `$${stats.avg_loot_per_run.toFixed(0)}` : '—'} color={stats?.known_loot ? 'yellow' : undefined} />
+            <ColStat label="BEST RUN" value={stats?.best_loot != null ? `$${stats.best_loot.toLocaleString()}` : '—'} color="yellow" />
+            <ColStat label="WORST RUN" value={stats?.worst_loot != null ? `$${stats.worst_loot.toLocaleString()}` : '—'} color="red" />
           </div>
         </div>
 
@@ -111,10 +112,10 @@ export default function Dashboard() {
             <p className="label-tag text-m-green">COMBAT</p>
           </div>
           <div className="divide-y divide-m-border">
-            <ColStat label="PVE KILLS" value={String(runs.reduce((s, r) => s + (r.combatant_eliminations || 0), 0))} color="green" />
-            <ColStat label="RUNNER KILLS" value={String(runs.reduce((s, r) => s + (r.runner_eliminations || 0), 0))} color="cyan" />
-            <ColStat label="DEATHS" value={String(stats?.total_deaths ?? 0)} color="red" />
-            <ColStat label="REVIVES" value={String(stats?.total_revives ?? 0)}
+            <ColStat label="PVE KILLS" value={stats?.known_pve_kills ? String(stats.total_pve_kills) : '—'} color={stats?.known_pve_kills ? 'green' : undefined} />
+            <ColStat label="RUNNER KILLS" value={stats?.known_runner_kills ? String(stats.total_pvp_kills) : '—'} color={stats?.known_runner_kills ? 'cyan' : undefined} />
+            <ColStat label="DEATHS" value={stats?.known_deaths ? String(stats.total_deaths) : '—'} color={stats?.known_deaths ? 'red' : undefined} />
+            <ColStat label="REVIVES" value={stats?.known_revives ? String(stats.total_revives) : '—'}
               color={(stats?.total_revives ?? 0) > 0 ? 'green' : undefined} />
           </div>
         </div>
@@ -125,14 +126,14 @@ export default function Dashboard() {
             <p className="label-tag text-m-green">TIME BY MAP</p>
           </div>
           <div className="divide-y divide-m-border">
-            {['Perimeter', 'Dire Marsh', 'Outpost', 'Cryo Archive'].map((mapName) => {
+            {Array.from(new Set(['Perimeter', 'Dire Marsh', 'Outpost', 'Cryo Archive', ...(stats?.time_by_map ?? []).map(m => m.map_name)])).map(mapName => {
               const mt = stats?.time_by_map?.find(t => t.map_name === mapName)
               const seconds = mt?.total_seconds ?? 0
               return (
                 <ColStat
                   key={mapName}
                   label={mapName.toUpperCase()}
-                  value={formatDuration(seconds)}
+                  value={mt ? formatDuration(seconds) : '—'}
                   color={seconds > 0 ? 'cyan' : undefined}
                 />
               )
@@ -146,13 +147,13 @@ export default function Dashboard() {
         <div className="flex items-center justify-between mb-3">
           <p className="label-tag text-m-text-muted">RECENT.RUNS</p>
           <div className="flex items-center gap-3">
-            {runs.some(r => !r.viewed) && (
+            {(unviewedCount > 0 || runs.some(r => !r.viewed)) && (
               <button
                 onClick={() => {
                   markAllRunsViewed().then(() => {
-                    setRuns(runs.map(r => ({ ...r, viewed: true })))
-                    refreshUnviewed()
-                  })
+                    refreshRuns()
+                    void refreshUnviewed()
+                  }).catch(error => console.error('[Dashboard] mark all read failed:', error))
                 }}
                 className="label-tag text-m-cyan hover:text-m-text transition-colors"
               >

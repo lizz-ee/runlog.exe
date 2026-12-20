@@ -1,6 +1,6 @@
 import { useEffect, useState, useCallback, memo } from 'react'
-import axios from 'axios'
-import { getFrameUrl, getThumbnailUrl, apiBase, dismissRecording, dismissAllFailed } from '../lib/api'
+import { getFrameUrl, getThumbnailUrl, getCaptureProfile, api, dismissRecording, dismissAllFailed } from '../lib/api'
+import type { CaptureProfile } from '../lib/types'
 import { useStore } from '../lib/store'
 import { formatTime } from '../lib/utils'
 
@@ -44,13 +44,15 @@ function getStageIndex(status: string): number {
   return idx >= 0 ? idx : -1
 }
 
-const PipelineProgress = memo(function PipelineProgress({ status, detail, p1Failed, p2Failed, runId, autoP2 }: {
+const PipelineProgress = memo(function PipelineProgress({ status, detail, p1Failed, p2Failed, runId, autoP2, pausedForGameplay, pausedPhase }: {
   status: string
   detail?: string | null
   p1Failed?: boolean
   p2Failed?: boolean
   runId?: number | null
   autoP2?: boolean
+  pausedForGameplay?: boolean
+  pausedPhase?: 'p1' | 'p2' | null
 }) {
   const isP1Failed = status === 'phase1_failed' || !!p1Failed
   const isP2Failed = !!p2Failed
@@ -70,7 +72,10 @@ const PipelineProgress = memo(function PipelineProgress({ status, detail, p1Fail
   // Determine label text
   let labelText = ''
   let labelColor = 'text-m-cyan'
-  if (isP2Paused) {
+  if (pausedForGameplay) {
+    labelText = pausedPhase === 'p2' ? 'HIGHLIGHTS PAUSED' : 'OCR PAUSED'
+    labelColor = 'text-m-yellow'
+  } else if (isP2Paused) {
     labelText = 'P2.PAUSED'
     labelColor = 'text-m-yellow'
   } else if (status === 'phase1_done') {
@@ -130,12 +135,12 @@ const PipelineProgress = memo(function PipelineProgress({ status, detail, p1Fail
         } else if (isCompleted) {
           colorClass = 'text-m-green'
         } else if (isActive) {
-          colorClass = 'text-m-cyan'
+          colorClass = pausedForGameplay ? 'text-m-yellow' : 'text-m-cyan'
         } else {
           colorClass = 'text-m-border/40'
         }
 
-        const spin = isActive && !isP2Waiting && !isP2Paused && (shape === 'square' || shape === 'triangle')
+        const spin = isActive && !pausedForGameplay && !isP2Waiting && !isP2Paused && (shape === 'square' || shape === 'triangle')
 
         return (
           <div key={stage.key} className={`flex items-center ${phaseGap ? 'ml-2' : 'ml-[3px]'} ${i === 0 ? 'ml-0' : ''}`}>
@@ -146,7 +151,7 @@ const PipelineProgress = memo(function PipelineProgress({ status, detail, p1Fail
             <div>
               <svg width="8" height="8" viewBox="0 0 8 8" className={`${colorClass} ${spin ? 'animate-spin-slow' : ''}`} style={{
                 ...(spin ? { animationDuration: '3s' } : {}),
-                ...((isActive || (isP2Waiting && i === 0)) && !isP2Paused ? { filter: 'drop-shadow(0 0 3px currentColor)' } : {}),
+                ...((isActive || (isP2Waiting && i === 0)) && !pausedForGameplay && !isP2Paused ? { filter: 'drop-shadow(0 0 3px currentColor)' } : {}),
               }}>
                 {shape === 'circle' && (
                   <circle cx="4" cy="4" r="3.5" fill="currentColor" />
@@ -189,25 +194,58 @@ function ScanLine({ gradient }: { gradient: string }) {
 export default function Live() {
   const status = useStore(s => s.captureStatus)
   const error = useStore(s => s.captureError)
-  const [frameKey, setFrameKey] = useState(0)
+  const [frameKey, setFrameKey] = useState<number | null>(null)
+  const [profile, setProfile] = useState<CaptureProfile | null>(null)
+  const [profileError, setProfileError] = useState(false)
   // dismissing state removed — recordings auto-save on completion
-  const { addToast } = useStore()
+  const addToast = useStore(s => s.addToast)
 
-  // Frame refresh interval — specific to the low-rate diagnostic preview.
-  // Freeze the image while recording so a dashboard left open on a second
-  // monitor never competes with gameplay by decoding repeated 4K JPEGs.
   useEffect(() => {
-    if (status?.recording) return
-    const frameInterval = setInterval(() => {
-      if (!document.hidden) setFrameKey(k => k + 1)
-    }, 2000)
-    return () => clearInterval(frameInterval)
-  }, [status?.recording])
+    let cancelled = false
+    getCaptureProfile().then(value => {
+      if (cancelled) return
+      setProfile(value)
+      setProfileError(false)
+    }).catch(() => {
+      if (!cancelled) setProfileError(true)
+    })
+    return () => { cancelled = true }
+  }, [status?.game_id, status?.profile_version])
+
+  const hasPreview = status?.active && status.capture_mode === 'wgc' && status.has_frame
+  const previewSequence = status?.preview_sequence
+  const recording = status?.recording
+  // Status already carries the latest preview revision. A static menu can remain
+  // on screen indefinitely without downloading and decoding the same JPEG again.
+  useEffect(() => {
+    if (!hasPreview) {
+      setFrameKey(null)
+      return
+    }
+    const refresh = () => {
+      if (!document.hidden) setFrameKey(previous =>
+        recording && previous !== null ? previous : previewSequence ?? Date.now())
+    }
+    refresh()
+    document.addEventListener('visibilitychange', refresh)
+    // Compatibility with an older backend that does not report a revision.
+    const timer = previewSequence == null && !recording ? window.setInterval(refresh, 5000) : undefined
+    return () => {
+      document.removeEventListener('visibilitychange', refresh)
+      window.clearInterval(timer)
+    }
+  }, [hasPreview, previewSequence, recording])
 
   const allItems = status?.processing_items || []
   // Filter out done/complete items — they vanish from the queue
   const processingItems = allItems.filter(i => !['done', 'complete'].includes(i.status))
   const counts = status?.status_counts || {}
+  const pausedItems = processingItems.filter(item => item.paused_for_gameplay)
+  const pausedHighlights = pausedItems.filter(item => item.paused_phase === 'p2').length
+  const pausedOcr = pausedItems.length - pausedHighlights
+  const queuedCount = processingItems.filter(item => item.status === 'queued' && !item.paused_for_gameplay).length
+  const fullGameGuard = status?.processing_guard_mode === 'game'
+  const statsOnly = status?.tracking_mode === 'stats' || status?.recording_backend === 'stats'
 
   // Show newest first
   const displayItems = [...processingItems].reverse()
@@ -220,7 +258,15 @@ export default function Live() {
         <h2 className="text-xl font-display font-black tracking-wider text-m-text mt-1">
           DETECTION SYSTEM
         </h2>
+        <p className="text-[10px] font-mono text-m-text-muted mt-2">
+          {profile ? `${profile.name} · profile ${profile.version}` : profileError ? 'Detection profile unavailable' : 'Loading detection profile…'}
+        </p>
       </div>
+      {status?.capture_warning && (
+        <p role="status" className="border border-m-yellow/30 bg-m-yellow/5 px-3 py-2 text-[10px] font-mono text-m-yellow">
+          {status.capture_warning}
+        </p>
+      )}
 
       {/* Detection Feed — cyberpunk terminal with CSS overlays */}
       <div>
@@ -265,11 +311,17 @@ export default function Live() {
             <p className="text-[11px] font-mono font-bold tracking-wider text-m-green">
               RUNLOG CAPTURE SYSTEMS
             </p>
+            {status?.window_found && status.wgc_delivery_mode && (
+              <p className="text-[9px] font-mono text-m-text-muted">
+                CAPTURE LIMIT {status.wgc_delivery_cap_fps != null ? `${status.wgc_delivery_cap_fps} FPS` : 'SYSTEM DEFAULT'}
+              </p>
+            )}
             {status?.recording ? (
               <>
               <p className="text-[10px] font-mono text-m-red font-bold mt-0.5">
-                ■ REC {formatTime(status.recording_seconds)}
+                {statsOnly ? '● STATS' : '■ REC'} {formatTime(status.recording_seconds)}
               </p>
+              {!statsOnly && <>
               <p className={`text-[8px] font-mono tracking-widest ${
                 status.recording_health === 'healthy'
                   ? 'text-m-green'
@@ -280,6 +332,8 @@ export default function Live() {
                 CAP {(status.recording_capture_fps_recent || 0).toFixed(1)}
                 {' // '}ENC {(status.recording_submitted_fps_recent || 0).toFixed(1)}
                 {' // '}DROP {status.recording_dropped_frames || 0}
+                {status.recording_health === 'recovering' ? ' // RECOVERING' : ''}
+                {(status.recording_recoveries || 0) > 0 ? ` // RECOVERIES ${status.recording_recoveries}` : ''}
               </p>
               <p className={`text-[8px] font-mono tracking-widest ${
                 status.audio_capture_active
@@ -294,6 +348,7 @@ export default function Live() {
                     ? 'VIDEO.ONLY'
                     : 'AUDIO.STANDBY'}
               </p>
+              </>}
               </>
             ) : (
               <p className={`text-[10px] font-mono mt-0.5 ${
@@ -302,7 +357,7 @@ export default function Live() {
                   : 'text-m-text-muted/50'
               }`}>
                 {status?.active && status?.window_found && status?.has_frame
-                  ? 'ARMED // REC STARTS AT DEPLOYMENT'
+                  ? statsOnly ? 'ARMED // STATS START AT DEPLOYMENT' : 'ARMED // REC STARTS AT DEPLOYMENT'
                   : 'STANDBY'}
               </p>
             )}
@@ -320,7 +375,7 @@ export default function Live() {
               )}
               <p className="text-[8px] font-mono text-m-cyan/50 tracking-widest">
                 {status?.recording
-                  ? 'DIAGNOSTIC PREVIEW PAUSED // RECORDING UNAFFECTED'
+                  ? statsOnly ? 'DIAGNOSTIC PREVIEW PAUSED // STATS CAPTURE ACTIVE' : 'DIAGNOSTIC PREVIEW PAUSED // RECORDING UNAFFECTED'
                   : 'DIAGNOSTIC PREVIEW // 0.5 FPS // RECORDING INDEPENDENT'}
               </p>
             </div>
@@ -334,53 +389,26 @@ export default function Live() {
             </div>
           </div>
 
-          {/* OCR regions overlay — CSS positioned */}
-          {status?.active && status?.capture_mode === 'wgc' && status?.has_frame && (
-            <>
-              {/* OCR.DEPLOY — center, map name detection */}
-              <div className="absolute z-10 pointer-events-none" style={{ left: '35%', top: '38%', width: '30%', height: '27%' }}>
-                <span className="absolute -top-4 left-0 text-[8px] font-mono text-m-cyan/50 tracking-wider">OCR.DEPLOY</span>
+          {/* Draw the same normalized regions used by the active capture profile. */}
+          {status?.active && status?.capture_mode === 'wgc' && status?.has_frame && profile &&
+            Object.entries(profile.regions).map(([name, [x0, y0, x1, y1]]) => (
+              <div key={name} className="absolute z-10 pointer-events-none" style={{
+                left: `${x0 * 100}%`, top: `${y0 * 100}%`,
+                width: `${(x1 - x0) * 100}%`, height: `${(y1 - y0) * 100}%`,
+              }}>
+                <span className="absolute -top-4 left-0 text-[8px] font-mono text-m-cyan tracking-wider">OCR.{name.toUpperCase()}</span>
                 <div className="w-full h-full border border-m-cyan/30 bg-m-cyan/[0.02] overflow-hidden relative">
                   <ScanLine gradient="from-m-cyan/[0.1]" />
-                  <div className="absolute top-0 left-0 w-2 h-2 border-l border-t border-m-cyan/60" />
-                  <div className="absolute top-0 right-0 w-2 h-2 border-r border-t border-m-cyan/60" />
-                  <div className="absolute bottom-0 left-0 w-2 h-2 border-l border-b border-m-cyan/60" />
-                  <div className="absolute bottom-0 right-0 w-2 h-2 border-r border-b border-m-cyan/60" />
                 </div>
               </div>
-
-              {/* OCR.ENDGAME — upper center, //RUN_COMPLETE */}
-              <div className="absolute z-10 pointer-events-none" style={{ left: '28%', top: '13.5%', width: '44%', height: '14%' }}>
-                <span className="absolute -top-4 left-0 text-[8px] font-mono text-m-green/50 tracking-wider">OCR.ENDGAME</span>
-                <div className="w-full h-full border border-m-green/20 bg-m-green/[0.01] overflow-hidden relative">
-                  <ScanLine gradient="from-m-green/[0.1]" />
-                  <div className="absolute top-0 left-0 w-2 h-2 border-l border-t border-m-green/40" />
-                  <div className="absolute top-0 right-0 w-2 h-2 border-r border-t border-m-green/40" />
-                  <div className="absolute bottom-0 left-0 w-2 h-2 border-l border-b border-m-green/40" />
-                  <div className="absolute bottom-0 right-0 w-2 h-2 border-r border-b border-m-green/40" />
-                </div>
-              </div>
-
-              {/* OCR.LOBBY — bottom center, PREPARE/READY UP */}
-              <div className="absolute z-10 pointer-events-none" style={{ left: '33%', top: '72%', width: '34%', height: '17%' }}>
-                <span className="absolute -top-4 left-0 text-[8px] font-mono text-m-yellow/50 tracking-wider">OCR.LOBBY</span>
-                <div className="w-full h-full border border-m-yellow/30 bg-m-yellow/[0.02] overflow-hidden relative">
-                  <ScanLine gradient="from-m-yellow/[0.1]" />
-                  <div className="absolute top-0 left-0 w-2 h-2 border-l border-t border-m-yellow/60" />
-                  <div className="absolute top-0 right-0 w-2 h-2 border-r border-t border-m-yellow/60" />
-                  <div className="absolute bottom-0 left-0 w-2 h-2 border-l border-b border-m-yellow/60" />
-                  <div className="absolute bottom-0 right-0 w-2 h-2 border-r border-b border-m-yellow/60" />
-                </div>
-              </div>
-            </>
-          )}
+            ))}
 
           {/* The actual feed — no PIL debug overlay */}
-          {status?.active && status?.capture_mode === 'wgc' && status?.has_frame ? (
+          {hasPreview && frameKey !== null ? (
             <img
-              src={`${getFrameUrl()}?t=${frameKey}`}
+              src={getFrameUrl(frameKey)}
               alt=""
-              className="w-full aspect-video object-contain relative z-0 text-transparent"
+              className="w-full relative z-0 text-transparent"
             />
           ) : (
             <div className="h-[400px] flex items-center justify-center flex-col gap-4 relative z-0">
@@ -420,7 +448,7 @@ export default function Live() {
           <div className="flex items-center gap-3 text-[10px] font-mono text-m-text-muted">
             {status?.processing_guard_active && (
               <span className="text-m-yellow">
-                {status.processing_paused_for_recording ? 'RUN GUARD' : 'FULL GAME GUARD'}
+                {fullGameGuard ? 'FULL GAME GUARD' : 'RUN GUARD'}
               </span>
             )}
             <span>{processingItems.length} TOTAL</span>
@@ -443,22 +471,21 @@ export default function Live() {
           </div>
         </div>
       <div className="bg-m-card border border-m-border px-6 pt-4 pb-5 relative overflow-hidden">
-        {status?.processing_guard_active && (counts.queued || 0) > 0 && (
+        {status?.processing_guard_active && (pausedItems.length > 0 || queuedCount > 0) && (
           <div className="mb-4 border border-m-yellow/30 bg-m-yellow/[0.04] px-4 py-3 flex items-center justify-between gap-4">
             <div>
               <p className="text-[10px] font-mono font-bold tracking-[0.16em] text-m-yellow">
-                {status.processing_paused_for_recording
-                  ? 'PROCESSING PAUSED WHILE RECORDING'
-                  : 'PROCESSING PAUSED WHILE MARATHON IS OPEN'}
+                {fullGameGuard ? 'PROCESSING PAUSED WHILE MARATHON IS OPEN' : 'PROCESSING PAUSED FOR THIS MATCH'}
               </p>
               <p className="mt-1 text-[9px] font-mono tracking-wider text-m-text-muted">
-                {counts.queued} RUN{counts.queued === 1 ? '' : 'S'} SAFELY QUEUED // ANALYSIS RESUMES {
-                  status.processing_paused_for_recording ? 'AFTER THE RUN' : 'AFTER THE GAME CLOSES'
-                }
+                {pausedOcr > 0 && <>{pausedOcr} OCR JOB{pausedOcr === 1 ? '' : 'S'} PAUSED · </>}
+                {pausedHighlights > 0 && <>{pausedHighlights} HIGHLIGHT JOB{pausedHighlights === 1 ? '' : 'S'} PAUSED · </>}
+                {queuedCount > 0 && <>{queuedCount} QUEUED · </>}
+                RESUMES {fullGameGuard ? 'WHEN MARATHON CLOSES' : 'AFTER THE MATCH'}
               </p>
             </div>
             <span className="shrink-0 text-[10px] font-mono font-bold text-m-yellow">
-              {status.processing_paused_for_recording ? 'RUN ONLY' : 'FULL GAME'}
+              {fullGameGuard ? 'FULL GAME' : 'RUN ONLY'}
             </span>
           </div>
         )}
@@ -492,9 +519,10 @@ export default function Live() {
                   <p className="text-[8px] font-mono tracking-[0.2em] text-m-text-muted/40 mb-2">{phase.label}</p>
                   <div className="flex gap-[2px]">
                     {phase.stages.map((stage, si) => {
-                      const count = stage.key === 'analyzing_gameplay'
+                      const phaseCount = stage.key === 'analyzing_gameplay'
                         ? (counts[stage.key] || 0) + (counts['analyzing'] || 0)
                         : (counts[stage.key] || 0)
+                      const count = phaseCount - pausedItems.filter(item => item.status === stage.key).length
                       const hasItems = count > 0
                       const isFirst = si === 0
                       const isLast = si === phase.stages.length - 1
@@ -581,7 +609,7 @@ export default function Live() {
                       <div className="flex items-center gap-2">
                         <button
                           onClick={() => {
-                            axios.post(`${apiBase}/api/capture/recording/retry`, { filename: item.file })
+                            api.post(`/capture/recording/retry`, { filename: item.file })
                               .then(() => addToast({ type: 'info', title: 'RETRYING', body: item.file }))
                               .catch(() => addToast({ type: 'error', title: 'RETRY FAILED', body: item.file }))
                           }}
@@ -611,7 +639,7 @@ export default function Live() {
                         </div>
                       </div>
                     ) : (
-                      <PipelineProgress status={item.status} detail={item.detail} p1Failed={item.p1_failed} p2Failed={item.p2_failed} runId={item.run_id} autoP2={status?.auto_p2} />
+                      <PipelineProgress status={item.status} detail={item.detail} p1Failed={item.p1_failed} p2Failed={item.p2_failed} runId={item.run_id} autoP2={status?.auto_p2} pausedForGameplay={item.paused_for_gameplay} pausedPhase={item.paused_phase} />
                     )}
                   </div>
                 </div>

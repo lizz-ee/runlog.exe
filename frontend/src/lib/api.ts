@@ -1,13 +1,47 @@
 import axios from 'axios'
-import { getApiBaseUrl } from './electron'
+import { getApiBaseUrl, getApiToken } from './electron'
 import type {
   Run, PaginatedRuns, Runner, Loadout, Weapon, ShellStats,
   OverviewStats, MapStats, TrendData, Session, SpawnHeatmap,
-  CaptureStatus, Clip,
+  CaptureStatus, CaptureProfile, Clip,
 } from './types'
 
 const apiBase = getApiBaseUrl()
-const api = axios.create({ baseURL: `${apiBase}/api` })
+export const api = axios.create({ baseURL: `${apiBase}/api` })
+api.interceptors.request.use(config => {
+  const token = getApiToken()
+  if (token) config.headers.set('X-Runlog-Token', token)
+  return config
+})
+api.interceptors.response.use(response => response, error => {
+  // Axios error objects include request headers. Keep credentials out of UI
+  // diagnostics while preserving the status/detail callers use for feedback.
+  const token = getApiToken()
+  const redact = (value: string) => token ? value.split(token).join('[REDACTED]') : value
+  const detail = typeof error.response?.data?.detail === 'string'
+    ? redact(error.response.data.detail) : undefined
+  const safeError = new Error(detail || redact(String(error.message || 'RunLog request failed')))
+  if (error.response) Object.assign(safeError, { response: { status: error.response.status, data: { detail } } })
+  return Promise.reject(safeError)
+})
+
+export function apiAuthHeaders(): Record<string, string> {
+  const token = getApiToken()
+  return token ? { 'X-Runlog-Token': token } : {}
+}
+
+/** Credential query strings are restricted to local media and EventSource URLs. */
+export function authenticatedMediaUrl(path: string): string {
+  if (!/^\/api\/(?:sse\/events$|capture\/(?:frame$|clips\/|thumbnail\/)|runs\/\d+\/evidence\/)/.test(path)) {
+    throw new Error('Unsupported media path')
+  }
+  const token = getApiToken()
+  return `${apiBase}${path}${token ? `${path.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}` : ''}`
+}
+
+function mediaFilePath(filename: string): string {
+  return filename.split(/[\\/]/).map(encodeURIComponent).join('/')
+}
 
 export { apiBase }
 
@@ -62,6 +96,10 @@ export async function cutClip(source: string, inPoint: number, outPoint: number,
 
 // Settings
 export interface AppSettings {
+  player_gamertag: string
+  capture_mode: 'video' | 'stats'
+  resource_mode: 'balanced' | 'low'
+  low_decode_adapter: 'windows' | 'integrated'
   has_api_key: boolean
   api_key_masked: string
   api_key_source: string
@@ -144,7 +182,7 @@ export async function cliLogin(): Promise<{ status: string }> {
   return data
 }
 
-export async function getCliLatestVersion(): Promise<{ latest: string }> {
+export async function getCliLatestVersion(): Promise<{ latest: string | null; available: boolean }> {
   const { data } = await api.get('/settings/cli-latest-version')
   return data
 }
@@ -231,8 +269,33 @@ export async function createSession(notes?: string): Promise<Session> {
 }
 
 // Capture
-export async function getCaptureStatus(): Promise<CaptureStatus> {
-  const { data } = await api.get<CaptureStatus>('/capture/status')
+export async function getCaptureStatus(signal?: AbortSignal): Promise<CaptureStatus> {
+  const { data } = await api.get<CaptureStatus>('/capture/status', { signal })
+  return data
+}
+
+export async function getCaptureProfile(): Promise<CaptureProfile> {
+  const { data } = await api.get<CaptureProfile>('/capture/profile')
+  return data
+}
+
+export async function importCaptureProfile(profile: Record<string, unknown>): Promise<CaptureProfile> {
+  const { data } = await api.put<CaptureProfile>('/capture/profile', profile)
+  return data
+}
+
+export async function rollbackCaptureProfile(): Promise<CaptureProfile> {
+  const { data } = await api.post<CaptureProfile>('/capture/profile/rollback')
+  return data
+}
+
+export function getRunEvidenceUrl(runId: number, field: string, observation?: number): string {
+  const query = observation === undefined ? '' : `?observation=${observation}`
+  return authenticatedMediaUrl(`/api/runs/${runId}/evidence/${encodeURIComponent(field)}${query}`)
+}
+
+export async function reprocessRunEvidence(runId: number): Promise<{ status: string; run_id: number }> {
+  const { data } = await api.post(`/runs/${runId}/reprocess`)
   return data
 }
 
@@ -249,9 +312,9 @@ export interface RecordingAssets {
   sprite_frames: number | null
 }
 
-export async function getRecordingAssets(filepath: string): Promise<RecordingAssets> {
+export async function getRecordingAssets(filepath: string, signal?: AbortSignal): Promise<RecordingAssets> {
   const encodedPath = filepath.split('/').map(encodeURIComponent).join('/')
-  const { data } = await api.get<RecordingAssets>(`/capture/recording/assets/${encodedPath}`)
+  const { data } = await api.get<RecordingAssets>(`/capture/recording/assets/${encodedPath}`, { signal })
   return data
 }
 
@@ -259,8 +322,21 @@ export async function deleteClip(filename: string): Promise<void> {
   await api.post('/capture/clip/delete', { filename })
 }
 
-export async function deleteKeptRecording(runId: number): Promise<void> {
-  await api.post('/capture/recording/delete-kept', { run_id: runId })
+export interface RecordingDeletionResult {
+  run_id: number
+  status: 'deleted' | 'cleanup_pending'
+  retryable?: boolean
+  warning?: string
+}
+
+export async function deleteKeptRecording(runId: number): Promise<RecordingDeletionResult> {
+  const { data } = await api.post<RecordingDeletionResult>('/capture/recording/delete-kept', { run_id: runId })
+  return data
+}
+
+export async function getPendingRecordingCleanups(): Promise<number[]> {
+  const { data } = await api.get<{ run_ids: number[] }>('/capture/recording/cleanup-pending')
+  return data.run_ids
 }
 
 export async function dismissRecording(filename: string): Promise<void> {
@@ -276,13 +352,14 @@ export async function setAutoPhase(phase: 1 | 2, enabled: boolean): Promise<void
 }
 
 export function getClipUrl(filename: string): string {
-  return `${apiBase}/api/capture/clips/${filename}`
+  return authenticatedMediaUrl(`/api/capture/clips/${mediaFilePath(filename)}`)
 }
 
-export function getFrameUrl(): string {
-  return `${apiBase}/api/capture/frame`
+export function getFrameUrl(cacheKey?: number): string {
+  const url = authenticatedMediaUrl('/api/capture/frame')
+  return cacheKey === undefined ? url : `${url}${url.includes('?') ? '&' : '?'}t=${cacheKey}`
 }
 
 export function getThumbnailUrl(filename: string): string {
-  return `${apiBase}/api/capture/thumbnail/${filename}`
+  return authenticatedMediaUrl(`/api/capture/thumbnail/${mediaFilePath(filename)}`)
 }

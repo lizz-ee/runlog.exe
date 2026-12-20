@@ -9,15 +9,58 @@ import os
 import subprocess
 import mimetypes
 import threading
+import json
+import re
+from pathlib import Path
+from contextlib import contextmanager, nullcontext
+import tempfile
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response, JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from ..capture import AutoCapture
 from ..config import _STORAGE_DIR
 
 router = APIRouter()
+
+
+@router.get("/profile")
+def capture_profile():
+    from ..game_profiles import get_game_profile
+    return get_game_profile()
+
+
+@router.put("/profile")
+def update_capture_profile(profile: dict):
+    from ..game_profiles import install_game_profile
+    with _engine_lock:
+        with _engine._recording_lock if _engine else nullcontext():
+            if _engine and _engine._recording:
+                raise HTTPException(status_code=409, detail="Finish the current capture before updating its profile")
+            try:
+                updated = install_game_profile(profile)
+            except ValueError as error:
+                raise HTTPException(status_code=422, detail=str(error))
+            if _engine:
+                _engine.restart_recorder()
+            return updated
+
+
+@router.post("/profile/rollback")
+def rollback_capture_profile():
+    from ..game_profiles import rollback_game_profile
+    with _engine_lock:
+        with _engine._recording_lock if _engine else nullcontext():
+            if _engine and _engine._recording:
+                raise HTTPException(status_code=409, detail="Finish the current capture before restoring its profile")
+            try:
+                restored = rollback_game_profile()
+            except ValueError as error:
+                raise HTTPException(status_code=400, detail=str(error))
+            if _engine:
+                _engine.restart_recorder()
+            return restored
 
 # -- Module-level singleton --------------------------------------------
 
@@ -47,7 +90,7 @@ def _safe_path(base_dir: str, user_path: str) -> str:
     from pathlib import Path
     base = Path(base_dir).resolve()
     resolved = (base / user_path).resolve()
-    if not str(resolved).startswith(str(base) + os.sep) and resolved != base:
+    if not resolved.is_relative_to(base):
         raise HTTPException(status_code=400, detail="Invalid path")
     return str(resolved)
 
@@ -154,9 +197,20 @@ def capture_start():
 @router.post("/stop")
 def capture_stop():
     """Stop the capture engine and all recording/detection."""
-    engine = _get_engine()
-    status = engine.stop()
+    # start() creates new worker pools. Finish stopping the previous engine
+    # generation before another API request can start it again.
+    with _engine_lock:
+        status = _get_engine().stop()
     return JSONResponse(content=status)
+
+
+@router.get("/desktop-status")
+def desktop_status():
+    """Status sampled by Electron even when its dashboard is hidden."""
+    if _engine is None:
+        return JSONResponse(content={"active": False, "recording": False, "window_found": False,
+                                     "queue_size": 0, "processing_items": []})
+    return JSONResponse(content=_engine.get_desktop_status())
 
 
 @router.get("/status")
@@ -191,7 +245,10 @@ def capture_status():
             "audio_capture_path": None,
             "audio_capture_error": None,
             "capture_resolution": None,
+            "wgc_delivery_cap_fps": None,
+            "wgc_delivery_mode": None,
             "has_frame": False,
+            "preview_sequence": 0,
             "window_found": False,
             "last_detection": None,
             "detection_count": 0,
@@ -274,6 +331,8 @@ def list_clips():
     if os.path.exists(CLIPS_DIR):
         # Walk run subfolders: clips/run_YYYYMMDD_HHMMSS/
         for run_folder in sorted(os.listdir(CLIPS_DIR), reverse=True):
+            if run_folder.startswith(".runlog-highlights-"):
+                continue  # A worker can discard its private staging directory at any time.
             run_folder_path = os.path.join(CLIPS_DIR, run_folder)
             if not os.path.isdir(run_folder_path):
                 # Legacy flat clip — handle for backwards compat
@@ -406,6 +465,14 @@ class RecordingAction(BaseModel):
     filename: str
     run_id: int | None = None
 
+    @field_validator("filename")
+    @classmethod
+    def validate_capture_filename(cls, value):
+        if (not value or os.path.basename(value) != value or "\x00" in value
+                or not value.endswith((".mp4", ".stats.json"))):
+            raise ValueError("A capture filename without directories is required")
+        return value
+
 
 @router.post("/recording/keep")
 def keep_recording(body: RecordingAction):
@@ -414,8 +481,10 @@ def keep_recording(body: RecordingAction):
     if not filename:
         raise HTTPException(status_code=400, detail="filename required")
 
-    run_tag = filename.replace(".mp4", "")
-    filepath = os.path.join(CLIPS_DIR, run_tag, filename)
+    if not filename.endswith(".mp4"):
+        raise HTTPException(status_code=400, detail="Only video recordings can be kept as playable media")
+    run_tag = filename.removesuffix(".mp4")
+    filepath = _safe_path(CLIPS_DIR, os.path.join(run_tag, filename))
     if not os.path.exists(filepath):
         raise HTTPException(status_code=404, detail="Recording not found")
 
@@ -449,17 +518,38 @@ def delete_recording(body: RecordingAction):
         raise HTTPException(status_code=400, detail="filename required")
 
     import shutil
-    run_tag = filename.replace(".mp4", "")
-    run_dir = os.path.join(CLIPS_DIR, run_tag)
-
-    # Remove the entire run folder (recording, screenshots, clips, markers)
-    if os.path.isdir(run_dir):
-        shutil.rmtree(run_dir, ignore_errors=True)
+    run_tag = filename.removesuffix(".stats.json").removesuffix(".mp4")
+    run_dir = _safe_path(CLIPS_DIR, run_tag)
+    if os.path.normcase(run_dir) == os.path.normcase(os.path.abspath(CLIPS_DIR)):
+        raise HTTPException(status_code=400, detail="A run directory is required")
+    engine = _engine
+    folder = Path(run_dir)
+    capture_names = (run_tag + ".mp4", run_tag + ".stats.json")
+    with engine._recording_lock if engine else nullcontext():
+        if engine and engine._recording_path and Path(engine._recording_path).parent == folder:
+            raise HTTPException(status_code=409, detail="This capture is still active")
+        with engine._p2_active_lock if engine else nullcontext():
+            if engine:
+                if (any(Path(source).parent == folder for source in engine._p1_processing)
+                        or any(Path(source).parent == folder for source, _ in engine._p2_processing)):
+                    raise HTTPException(status_code=409, detail="This capture is being processed")
+                with engine._processing_lock:
+                    if any(item["file"] in capture_names and item["status"] not in ("error", "phase1_done", "done", "queued")
+                           for item in engine._processing_items):
+                        raise HTTPException(status_code=409, detail="This capture is being processed")
+            if folder.is_dir():
+                shutil.rmtree(folder)
+            if engine:
+                # Both evidence formats share this folder. Block queued workers
+                # before releasing their ownership lock.
+                engine._dismissed_files.update(capture_names)
 
     # Remove from processing queue UI
-    if _engine:
-        _engine.remove_processing_item(filename)
+    if engine:
+        for name in capture_names:
+            engine.dismiss_item(name)
 
+    invalidate_clips_cache()
     return JSONResponse(content={"status": "deleted"})
 
 
@@ -565,12 +655,34 @@ def delete_clip(body: dict):
     return JSONResponse(content={"status": "deleted", "filename": filename})
 
 
+@router.get("/recording/cleanup-pending")
+def get_pending_recording_cleanups():
+    """Expose retryable run IDs without leaking paths or modifying staged files."""
+    root = Path(CLIPS_DIR).resolve()
+    if not root.is_dir():
+        return JSONResponse(content={"run_ids": []})
+    run_ids = []
+    for candidate in root.glob(".runlog-delete-*.json"):
+        match = re.fullmatch(r"\.runlog-delete-([1-9]\d{0,18})\.json", candidate.name)
+        if match is None:
+            continue
+        run_id = int(match.group(1))
+        if run_id > 9223372036854775807:
+            continue
+        try:
+            if _load_pending_recording_deletion(run_id) is not None:
+                run_ids.append(run_id)
+        except HTTPException:
+            continue  # Invalid tickets never authorize discovery or cleanup.
+    return JSONResponse(content={"run_ids": sorted(run_ids)})
+
+
 @router.post("/recording/delete-kept")
 def delete_kept_recording(body: dict):
     """Delete a kept full recording and clear recording_path on the run."""
     run_id = body.get("run_id")
-    if not run_id:
-        raise HTTPException(status_code=400, detail="run_id required")
+    if isinstance(run_id, bool) or not isinstance(run_id, int) or run_id < 1:
+        raise HTTPException(status_code=400, detail="A positive integer run_id is required")
 
     from ..database import SessionLocal
     from ..models import Run
@@ -579,27 +691,245 @@ def delete_kept_recording(body: dict):
         run = db.query(Run).filter(Run.id == run_id).first()
         if not run:
             raise HTTPException(status_code=404, detail="Run not found")
-        if not run.recording_path:
+        pending = _load_pending_recording_deletion(run_id)
+        if not run.recording_path and pending is None:
             raise HTTPException(status_code=404, detail="No recording to delete")
 
-        recording_path = run.recording_path
-
-        # Delete mp4, thumbnail, and sprite sheet
-        if os.path.exists(recording_path):
-            os.remove(recording_path)
-        for suffix in ("_thumb.jpg", "_sprite.jpg", "_sprite.json"):
-            asset_path = recording_path.replace(".mp4", suffix)
-            if os.path.exists(asset_path):
-                os.remove(asset_path)
-
-        # Clear recording_path on the run
-        run.recording_path = None
-        db.commit()
+        recording_path = Path(_safe_path(CLIPS_DIR, run.recording_path)) if run.recording_path else pending["canonical"]
+        canonical = pending["canonical"] if pending else recording_path
+        if run.capture_source and run.capture_source.lower().endswith(".mp4"):
+            canonical = Path(_safe_path(CLIPS_DIR, run.capture_source))
+        if canonical.parent != recording_path.parent or (pending and canonical != pending["canonical"]):
+            raise HTTPException(status_code=409, detail="Recording ownership does not match its capture folder")
+        with _engine_lock:
+            engine = _engine
+            with engine._recording_lock if engine else nullcontext():
+                with engine._p2_active_lock if engine else nullcontext():
+                    source_key = os.path.normcase(os.path.abspath(canonical))
+                    if engine:
+                        if any(Path(source).parent == canonical.parent for source in engine._p1_processing):
+                            raise HTTPException(status_code=409, detail="Recording stats are being processed")
+                        if any(source == source_key for source, _identifier in engine._p2_processing):
+                            raise HTTPException(status_code=409, detail="Recording is being processed")
+                        if engine._recording_path and Path(engine._recording_path).parent == canonical.parent:
+                            raise HTTPException(status_code=409, detail="Recording is still active")
+                    if pending:
+                        if run.recording_path and recording_path.exists():
+                            raise HTTPException(status_code=409, detail="An interrupted deletion needs recovery; original recording retained")
+                        if Path(str(canonical.with_name(canonical.stem + "_audio.wav")) + ".recording").exists():
+                            raise HTTPException(status_code=409, detail="Game audio is still finishing")
+                        if run.recording_path:
+                            run.recording_path = None
+                            db.commit()
+                        deletion = _cleanup_recording_deletion(pending)
+                    else:
+                        paths = _full_recording_files(canonical, recording_path)
+                        # A locked file or failed commit restores every file already moved.
+                        with _staged_recording_deletion(paths, canonical.parent, run_id=run_id,
+                                                        canonical=canonical) as deletion:
+                            run.recording_path = None
+                            db.commit()
+                    if engine:
+                        engine._dismissed_files.add(canonical.name)
+                        engine._p2_waiting = [(f, r) for f, r in engine._p2_waiting if r != run_id]
+                        engine._p2_held = [(f, r) for f, r in engine._p2_held if r != run_id]
+            if engine:
+                engine.remove_processing_item(canonical.name)
+    except Exception:
+        db.rollback()
+        raise
     finally:
         db.close()
 
     invalidate_clips_cache()
-    return JSONResponse(content={"status": "deleted", "run_id": run_id})
+    return JSONResponse(content={"run_id": run_id, **deletion})
+
+
+def _load_pending_recording_deletion(run_id: int) -> dict | None:
+    """Read only the exact retry ticket for this run, never sweep staging folders."""
+    root = Path(CLIPS_DIR).resolve()
+    ticket = root / f".runlog-delete-{run_id}.json"
+    if not ticket.exists():
+        return None
+    try:
+        if ticket.is_symlink() or ticket.resolve().parent != root or ticket.stat().st_size > 262144:
+            raise ValueError("Invalid deletion ticket")
+        metadata = json.loads(ticket.read_text(encoding="utf-8"))
+        if (not isinstance(metadata, dict) or type(metadata.get("schema_version")) is not int or
+                metadata["schema_version"] != 1 or type(metadata.get("run_id")) is not int or
+                metadata["run_id"] != run_id):
+            raise ValueError("Deletion ticket does not match this run")
+        for field in ("canonical", "staging"):
+            value = metadata.get(field)
+            if (not isinstance(value, str) or not value or Path(value).is_absolute() or
+                    Path(value).drive or ".." in Path(value).parts):
+                raise ValueError("Invalid deletion ticket path")
+        canonical = Path(_safe_path(str(root), metadata["canonical"]))
+        raw_staging = root / metadata["staging"]
+        staging = raw_staging.resolve()
+        if (canonical.suffix.lower() != ".mp4" or staging.parent != canonical.parent or
+                not re.fullmatch(r"\.runlog-delete-[a-z0-9_]{8}", staging.name) or
+                os.path.normcase(str(raw_staging.absolute())) != os.path.normcase(str(staging))):
+            raise ValueError("Invalid owned staging directory")
+        names = metadata.get("files")
+        if not isinstance(names, list) or len(names) > 2048:
+            raise ValueError("Invalid deletion ticket files")
+        stem = re.escape(canonical.stem)
+        video_stem = stem + r"(?:_(?:part_\d+|complete(?:_\d+)?))?"
+        media = re.compile(video_stem + r"(?:\.mp4(?:\.(?:events|endgame))?|_(?:thumb\.jpg|sprite\.(?:jpg|json)))$", re.IGNORECASE)
+        exact = {canonical.name + suffix for suffix in (".segments.json", ".p1done", ".p2done", ".encoded", ".audio-recovery.json")}
+        wave_name = canonical.stem + "_audio.wav"
+        exact.update(wave_name + suffix for suffix in ("", ".timing.json", ".recovery.json"))
+        exact = {name.casefold() for name in exact}
+        if any(not isinstance(name, str) or not name or Path(name).name != name or "/" in name or "\\" in name
+               or not (media.fullmatch(name) or name.casefold() in exact) for name in names):
+            raise ValueError("Deletion ticket includes unowned files")
+        if len({os.path.normcase(name) for name in names}) != len(names):
+            raise ValueError("Deletion ticket repeats a file")
+        if staging.exists():
+            if not staging.is_dir() or any(child.name not in names or child.is_symlink() or
+                                          child.resolve().parent != staging or not child.is_file()
+                                          for child in staging.iterdir()):
+                raise ValueError("Staging contains files not owned by this deletion")
+        return {"ticket": ticket, "canonical": canonical, "staging": staging,
+                "files": [staging / name for name in names]}
+    except (OSError, ValueError, TypeError, KeyError, HTTPException) as error:
+        raise HTTPException(status_code=409, detail="Pending recording deletion metadata could not be verified") from error
+
+
+def _cleanup_recording_deletion(pending: dict) -> dict:
+    try:
+        for path in pending["files"]:
+            if path.exists():
+                path.unlink()
+        if pending["staging"].exists():
+            pending["staging"].rmdir()
+        pending["ticket"].unlink(missing_ok=True)
+        return {"status": "deleted"}
+    except OSError:
+        return {"status": "cleanup_pending", "retryable": True,
+                "warning": "Some recording files are still on disk. Close playback or make the files writable, then retry deletion."}
+
+
+@contextmanager
+def _staged_recording_deletion(paths: set[Path], folder: Path, *, run_id: int | None = None,
+                               canonical: Path | None = None):
+    """Make deletion reversible until the database change commits."""
+    # Reject routine Windows readonly failures before moving even the first file.
+    for path in paths:
+        if path.exists() and getattr(path.stat(), "st_file_attributes", 0) & 1:
+            raise HTTPException(status_code=409, detail="Recording files are read-only; make them writable before deleting")
+    staging = Path(tempfile.mkdtemp(prefix=".runlog-delete-", dir=folder))
+    moved = []
+    ticket = None
+    pending = None
+    deletion = {"status": "deleted"}
+    try:
+        for path in sorted(paths):
+            if not path.exists():
+                continue
+            if not path.is_file():
+                raise OSError("A recording asset is not a regular file")
+            destination = staging / path.name
+            path.replace(destination)
+            moved.append((path, destination))
+        if run_id is not None:
+            root = Path(CLIPS_DIR).resolve()
+            if canonical is None or canonical.resolve().parent != staging.parent.resolve():
+                raise ValueError("Deletion ownership does not match its staging folder")
+            destination = root / f".runlog-delete-{run_id}.json"
+            if destination.exists():
+                raise HTTPException(status_code=409, detail="A previous deletion still needs cleanup")
+            metadata = {"schema_version": 1, "run_id": run_id,
+                        "canonical": canonical.resolve().relative_to(root).as_posix(),
+                        "staging": staging.resolve().relative_to(root).as_posix(),
+                        "files": [path.name for _original, path in moved]}
+            temporary = None
+            try:
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=root,
+                                                  prefix=".runlog-delete-ticket-", suffix=".tmp", delete=False) as stream:
+                    temporary = Path(stream.name)
+                    json.dump(metadata, stream)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                temporary.replace(destination)
+                ticket = destination
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+            # Verify ownership and bounds before the caller commits its DB row.
+            pending = _load_pending_recording_deletion(run_id)
+        yield deletion
+    except BaseException as error:
+        restore_errors = []
+        for original, staged in reversed(moved):
+            try:
+                staged.replace(original)
+            except OSError as restore_error:
+                restore_errors.append(restore_error)
+        if restore_errors:
+            raise HTTPException(status_code=500, detail="Recording deletion failed; recoverable files were retained in its capture folder") from error
+        if ticket is not None:
+            ticket.unlink(missing_ok=True)
+        staging.rmdir()
+        if isinstance(error, OSError):
+            raise HTTPException(status_code=409, detail="Recording files are busy; close playback and retry") from error
+        raise
+    else:
+        if ticket is not None:
+            deletion.update(_cleanup_recording_deletion(pending))
+        else:
+            try:
+                for _original, staged in moved:
+                    staged.unlink()
+                staging.rmdir()
+            except OSError:
+                deletion.update(status="cleanup_pending", retryable=True,
+                                warning="Some recording files remain in the capture folder")
+
+
+def _full_recording_files(canonical: Path, review: Path) -> set[Path]:
+    folder = canonical.parent.resolve()
+    pattern = re.compile(re.escape(canonical.stem) + r"_(?:part_\d+|complete(?:_\d+)?)\.mp4$")
+    videos = {canonical.resolve(), review.resolve()}
+    if folder.is_dir():
+        videos.update(path.resolve() for path in folder.iterdir() if pattern.fullmatch(path.name))
+    manifest = Path(str(canonical) + ".segments.json")
+    if manifest.is_file():
+        try:
+            if manifest.stat().st_size > 262144:
+                raise ValueError("Recording manifest exceeds its size limit")
+            metadata = json.loads(manifest.read_text(encoding="utf-8"))
+            if not isinstance(metadata, dict) or not isinstance(metadata.get("segments", []), list):
+                raise ValueError("Recording manifest must contain an object and segment list")
+            names = [part["path"] for part in metadata.get("segments", [])]
+            if metadata.get("joined_path"):
+                names.append(metadata["joined_path"])
+            for name in names:
+                if not isinstance(name, str) or Path(name).name != name or "/" in name or "\\" in name:
+                    raise ValueError("Invalid capture media filename")
+                candidate = (folder / name).resolve()
+                if candidate.parent != folder or not (candidate.name == canonical.name or pattern.fullmatch(candidate.name)):
+                    raise ValueError("Invalid capture media reference")
+                videos.add(candidate)
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            raise HTTPException(status_code=409, detail="Recording recovery metadata could not be verified") from error
+    if any(path.parent != folder or path.suffix.lower() != ".mp4"
+           or not (path.name == canonical.name or pattern.fullmatch(path.name)) for path in videos):
+        raise HTTPException(status_code=400, detail="Invalid recording media path")
+    wave_path = canonical.with_name(canonical.stem + "_audio.wav")
+    if Path(str(wave_path) + ".recording").exists():
+        raise HTTPException(status_code=409, detail="Game audio is still finishing")
+    paths = set(videos)
+    for video in videos:
+        for suffix in ("_thumb.jpg", "_sprite.jpg", "_sprite.json"):
+            paths.add(video.with_name(video.stem + suffix))
+        for suffix in (".events", ".endgame"):
+            paths.add(Path(str(video) + suffix))
+    paths.update((wave_path, Path(str(wave_path) + ".timing.json"), Path(str(wave_path) + ".recovery.json"), manifest,
+                  Path(str(canonical) + ".p1done"), Path(str(canonical) + ".p2done"),
+                  Path(str(canonical) + ".encoded"), Path(str(canonical) + ".audio-recovery.json")))
+    return paths
 
 
 class ClipCutRequest(BaseModel):
@@ -659,7 +989,7 @@ def cut_custom_clip(body: ClipCutRequest):
         '-ss', str(body.in_point),
         '-i', source_path,
         '-t', str(duration),
-        '-c:v', 'copy', '-an',
+        '-map', '0:v:0', '-map', '0:a?', '-c', 'copy',
         '-movflags', '+faststart',
         clip_path,
     ]

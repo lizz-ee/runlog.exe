@@ -1,13 +1,12 @@
 import { useEffect, useState, useRef, useCallback, useMemo } from 'react'
 import { motion } from 'framer-motion'
-import { getMapStats, getRuns, getSpawnHeatmap } from '../lib/api'
+import { getMapStats, getSpawnHeatmap } from '../lib/api'
 import { useStore } from '../lib/store'
 import { MAPS } from '../lib/map-data'
 import { formatDuration } from '../lib/utils'
 import type { SpawnRef } from '../lib/map-data'
-import type { MapStats, Run, SpawnHeatmap } from '../lib/types'
-import axios from 'axios'
-import { apiBase } from '../lib/api'
+import type { MapStats, SpawnHeatmap } from '../lib/types'
+import { api } from '../lib/api'
 
 import mapDireMarsh from '../assets/map-dire-marsh.webp'
 import mapPerimeter from '../assets/map-perimeter.webp'
@@ -32,7 +31,6 @@ interface DragState {
 export default function Maps({ selectedMap, variant }: { selectedMap: string; variant?: 'Day' | 'Night' }) {
   const [mapStats, setMapStats] = useState<MapStats[]>([])
   const [heatmap, setHeatmap] = useState<SpawnHeatmap[]>([])
-  const [mapRuns, setMapRuns] = useState<Run[]>([])
   const [hoveredSpawn, setHoveredSpawn] = useState<string | null>(null)
   const [lockedSpawn, setLockedSpawn] = useState<string | null>(null)  // click-locked tooltip
   const [spawns, setSpawns] = useState<SpawnRef[]>([])
@@ -43,10 +41,13 @@ export default function Maps({ selectedMap, variant }: { selectedMap: string; va
   const [renamingSpawn, setRenamingSpawn] = useState<string | null>(null)  // spawn.id being renamed
   const [renameValue, setRenameValue] = useState('')
   const mapRef = useRef<HTMLDivElement>(null)
+  const dirtyRef = useRef(dirty)
+  const previousMap = useRef(selectedMap)
+  dirtyRef.current = dirty
 
-  const { captureStatus } = useStore()
-  const lastRunId = captureStatus?.last_result?.run_id
-  const doneCount = captureStatus?.processing_items?.filter(i => i.status === 'done').length ?? 0
+  const resourceMode = useStore(state => state.resourceMode)
+  const lastRunId = useStore(state => state.captureStatus?.last_result?.run_id)
+  const doneCount = useStore(state => state.captureStatus?.processing_items?.filter(i => i.status === 'done').length ?? 0)
 
   const mapData = MAPS[selectedMap]
   const currentStats = useMemo(() => mapStats.find((s) => s.map === selectedMap), [mapStats, selectedMap])
@@ -55,15 +56,31 @@ export default function Maps({ selectedMap, variant }: { selectedMap: string; va
 
   // Load spawns: try DB first, fall back to map-data.ts
   useEffect(() => {
+    let cancelled = false
     const md = MAPS[selectedMap]
     const fallback = md ? md.spawns.map(s => ({ ...s })) : []
+    if (previousMap.current !== selectedMap) {
+      previousMap.current = selectedMap
+      dirtyRef.current = new Set()
+      setDirty(new Set())
+      setSpawns([])
+      setLockedSpawn(null)
+    }
 
-    axios.get(`${apiBase}/api/spawns`, { params: { map_name: selectedMap } })
+    function applySpawns(next: SpawnRef[]) {
+      if (cancelled) return
+      setSpawns(current => next.map(spawn => {
+        const draft = current.find(existing => existing.id === spawn.id)
+        return draft && dirtyRef.current.has(spawn.id) ? draft : spawn
+      }))
+    }
+
+    api.get(`/spawns`, { params: { map_name: selectedMap } })
       .then(({ data }) => {
         if (data.length > 0) {
           // Build SpawnRef objects from DB records
           const dbSpawns: SpawnRef[] = data.map((s: { id: number; spawn_location?: string; x?: number; y?: number; notes?: string; game_coord_x?: number; game_coord_y?: number }) => ({
-            id: `${selectedMap.toLowerCase().replace(/\s/g, '_')}_${(s.spawn_location || 'unknown').toLowerCase().replace(/\s/g, '_')}_${s.id}`,
+            id: `spawn-${s.id}`,
             zone: s.spawn_location || 'Unknown',
             x: s.x ?? 50,
             y: s.y ?? 50,
@@ -74,35 +91,32 @@ export default function Maps({ selectedMap, variant }: { selectedMap: string; va
               ? [s.game_coord_x, s.game_coord_y] as [number, number]
               : undefined,
           }))
-          setSpawns(dbSpawns)
+          applySpawns(dbSpawns)
         } else {
-          setSpawns(fallback)
+          applySpawns(fallback)
         }
       })
-      .catch(() => setSpawns(fallback))
+      .catch(() => applySpawns(fallback))
 
-    setDirty(new Set())
+    return () => { cancelled = true }
   }, [selectedMap, lastRunId, doneCount])
 
   useEffect(() => {
+    let cancelled = false
     Promise.all([
       getMapStats(variant),
       getSpawnHeatmap(variant),
-      getRuns({
-        map_name: selectedMap,
-        ...(variant ? { map_variant: variant } : {}),
-        limit: 500,
-      }),
-    ]).then(([stats, spawnData, runData]) => {
+    ]).then(([stats, spawnData]) => {
+      if (cancelled) return
       setMapStats(stats)
       setHeatmap(spawnData)
-      setMapRuns(runData.items)
     }).catch((err) => {
+      if (cancelled) return
       console.error('Failed to load map variant data:', err)
       setMapStats([])
       setHeatmap([])
-      setMapRuns([])
     })
+    return () => { cancelled = true }
   }, [selectedMap, variant, lastRunId, doneCount])
 
   const toPercent = useCallback((clientX: number, clientY: number) => {
@@ -114,6 +128,7 @@ export default function Maps({ selectedMap, variant }: { selectedMap: string; va
   }, [])
 
   const onMouseDown = useCallback((e: React.MouseEvent, spawn: SpawnRef) => {
+    if (saving) return
     e.preventDefault()
     setDragState({
       spawnId: spawn.id,
@@ -122,7 +137,7 @@ export default function Maps({ selectedMap, variant }: { selectedMap: string; va
       startX: spawn.x,
       startY: spawn.y,
     })
-  }, [])
+  }, [saving])
 
   const onMouseMove = useCallback((e: React.MouseEvent) => {
     if (!dragState || !mapRef.current) return
@@ -144,13 +159,13 @@ export default function Maps({ selectedMap, variant }: { selectedMap: string; va
         if (!dirty.has(spawn.id)) continue
         if (spawn.dbId) {
           // Save by DB ID — exact match, no name ambiguity
-          await axios.put(`${apiBase}/api/spawns/update-coords-by-id`, {
+          await api.put(`/spawns/update-coords-by-id`, {
             id: spawn.dbId,
             x: spawn.x,
             y: spawn.y,
           })
         } else {
-          await axios.put(`${apiBase}/api/spawns/update-coords`, {
+          await api.put(`/spawns/update-coords`, {
             map_name: selectedMap,
             spawn_location: spawn.zone,
             x: spawn.x,
@@ -192,11 +207,11 @@ export default function Maps({ selectedMap, variant }: { selectedMap: string; va
       {/* Hero Stats */}
       <div className="grid grid-cols-4 gap-[1px] bg-m-border">
         <StatBlock label="RUNS" value={String(currentStats?.runs ?? 0)} accent />
-        <StatBlock label="SURVIVAL RATE" value={`${currentStats?.survival_rate ?? 0}%`}
-          color={(currentStats?.survival_rate ?? 0) >= 50 ? 'green' : 'red'} />
-        <StatBlock label="K/D" value={currentStats ? String(currentStats.kd) : '0.00'}
-          color={(currentStats?.kd ?? 0) >= 1 ? 'green' : 'red'} />
-        <StatBlock label="TOTAL TIME" value={formatDuration(currentStats?.time ?? 0)} color="cyan" />
+        <StatBlock label="SURVIVAL RATE" value={currentStats?.known_outcomes ? `${currentStats.survival_rate}%` : '—'}
+          color={currentStats?.known_outcomes ? (currentStats.survival_rate >= 50 ? 'green' : 'red') : undefined} />
+        <StatBlock label="K/D" value={currentStats?.known_kd_samples ? currentStats.kd.toFixed(2) : '—'}
+          color={currentStats?.known_kd_samples ? (currentStats.kd >= 1 ? 'green' : 'red') : undefined} />
+        <StatBlock label="TOTAL TIME" value={currentStats?.known_time ? formatDuration(currentStats.time) : '—'} color={currentStats?.known_time ? 'cyan' : undefined} />
       </div>
 
       {/* Map + Spawn sidebar — map defines height, sidebar is pinned alongside */}
@@ -303,8 +318,8 @@ export default function Maps({ selectedMap, variant }: { selectedMap: string; va
               <motion.div
                 className={`absolute rounded-full border ${borderClass}`}
                 style={{ width: 28, height: 28, left: -14, top: -14 }}
-                animate={{ opacity: [0.3, 0.6, 0.3], scale: [1, 1.2, 1] }}
-                transition={{ duration: 2.5, repeat: Infinity }}
+                animate={resourceMode === 'low' ? { opacity: 0.3, scale: 1 } : { opacity: [0.3, 0.6, 0.3], scale: [1, 1.2, 1] }}
+                transition={{ duration: resourceMode === 'low' ? 0 : 2.5, repeat: resourceMode === 'low' ? 0 : Infinity }}
               />
               <div className={`relative w-4 h-4 -ml-2 -mt-2 rounded-full border-2 flex items-center justify-center transition-all ${bgClass} ${isHovered || isDragging || lockedSpawn === spawn.id ? 'scale-150' : ''}`}>
                 <div className={`w-1.5 h-1.5 rounded-full ${dotClass}`} />
@@ -313,8 +328,7 @@ export default function Maps({ selectedMap, variant }: { selectedMap: string; va
               {/* Tooltip */}
               {(isHovered || isDragging || lockedSpawn === spawn.id) && (() => {
                 const loc = currentHeatmap?.locations.find(l => l.location === spawn.zone)
-                const totalRuns = loc ? loc.runs_survived + loc.runs_died : 0
-                const survRate = totalRuns > 0 ? Math.round(loc!.runs_survived / totalRuns * 100) : null
+                const survRate = loc?.survival_rate
                 return (
                   <div className={`absolute top-full left-1/2 -translate-x-1/2 mt-3 bg-m-black/95 border ${isUncharted ? 'border-m-cyan/40' : 'border-m-green/40'} px-3 py-2 min-w-[140px] z-[100] ${renamingSpawn === spawn.id ? '' : 'pointer-events-none'}`}>
                     {renamingSpawn === spawn.id ? (
@@ -323,13 +337,13 @@ export default function Maps({ selectedMap, variant }: { selectedMap: string; va
                         onSubmit={(e) => {
                           e.preventDefault()
                           if (!renameValue.trim() || !spawn.dbId) return
-                          axios.put(`${apiBase}/api/spawns/rename`, { id: spawn.dbId, spawn_location: renameValue.trim() })
+                          api.put(`/spawns/rename`, { id: spawn.dbId, spawn_location: renameValue.trim() })
                             .then(() => {
                               setSpawns(prev => prev.map(s => s.id === spawn.id ? { ...s, zone: renameValue.trim() } : s))
                               setRenamingSpawn(null)
                               setLockedSpawn(null)
                               // Refresh heatmap so stats follow the renamed spawn
-                              getSpawnHeatmap().then(setHeatmap).catch((e) => console.error('[Maps] refresh heatmap after rename failed:', e))
+                              getSpawnHeatmap(variant).then(setHeatmap).catch((e) => console.error('[Maps] refresh heatmap after rename failed:', e))
                             })
                         }}
                       >
@@ -363,20 +377,16 @@ export default function Maps({ selectedMap, variant }: { selectedMap: string; va
                     {isDragging && (
                       <p className="text-[10px] font-mono text-m-yellow mt-1">x: {spawn.x} &nbsp; y: {spawn.y}</p>
                     )}
-                    {!isDragging && loc && totalRuns > 0 && (() => {
+                    {!isDragging && loc && loc.count > 0 && (() => {
                       const killedBy = loc.killed_by?.length > 0 ? loc.killed_by[loc.killed_by.length - 1] : null
                       return (
                         <div className="mt-1.5 space-y-0.5">
                           <TooltipStat label="SPAWNS" value={`${loc.count}x`} />
-                          <TooltipStat label="SURVIVAL" value={`${survRate}%`} color={survRate! >= 50 ? 'green' : 'red'} />
-                          <TooltipStat label="WIN STREAK" value={(() => {
-                            // Count consecutive exfils from the end (most recent)
-                            // For now with 1 run per spawn, it's just survived ? 1 : 0
-                            // Will improve when we have multiple runs per spawn
-                            return String(loc.runs_survived > 0 && loc.runs_died === 0 ? loc.runs_survived : 0)
-                          })()} color={loc.runs_survived > 0 && loc.runs_died === 0 ? 'green' : undefined} />
+                          <TooltipStat label="SURVIVAL" value={survRate != null ? `${survRate}%` : '—'} color={survRate == null ? undefined : survRate >= 50 ? 'green' : 'red'} />
+                          <TooltipStat label="WIN STREAK" value={String(survRate == null ? '—' : loc.current_streak ?? '—')}
+                            color={(loc.current_streak ?? 0) > 0 ? 'green' : undefined} />
                           <div className="border-t border-m-border/30 my-1 pt-1" />
-                          <TooltipStat label="AVG LOOT" value={`$${Math.round(loc.avg_loot ?? 0).toLocaleString()}`} color="yellow" />
+                          <TooltipStat label="AVG LOOT" value={loc.avg_loot != null ? `$${loc.avg_loot.toLocaleString()}` : '—'} color="yellow" />
                           <TooltipStat label="BEST LOOT" value={loc.best_loot != null ? `$${loc.best_loot.toLocaleString()}` : '—'} color="yellow" />
                           <TooltipStat label="WORST LOOT" value={loc.worst_loot != null ? `$${loc.worst_loot.toLocaleString()}` : '—'} color={loc.worst_loot != null && loc.worst_loot < 0 ? 'red' : undefined} />
                           <div className="border-t border-m-border/30 my-1 pt-1" />
@@ -393,7 +403,7 @@ export default function Maps({ selectedMap, variant }: { selectedMap: string; va
                         </div>
                       )
                     })()}
-                    {!isDragging && (!loc || totalRuns === 0) && (
+                    {!isDragging && !loc?.count && (
                       <p className="text-[9px] text-m-text-muted mt-1">NO RUN DATA</p>
                     )}
                     {isDirty && (
@@ -447,24 +457,19 @@ export default function Maps({ selectedMap, variant }: { selectedMap: string; va
               {[...spawns].sort((a, b) => {
                 const aLoc = currentHeatmap?.locations.find(l => l.location === a.zone)
                 const bLoc = currentHeatmap?.locations.find(l => l.location === b.zone)
-                const aTotal = aLoc ? aLoc.runs_survived + aLoc.runs_died : 0
-                const bTotal = bLoc ? bLoc.runs_survived + bLoc.runs_died : 0
-                const aSurv = aTotal > 0 ? aLoc!.runs_survived / aTotal : -1
-                const bSurv = bTotal > 0 ? bLoc!.runs_survived / bTotal : -1
-                const aStreak = aLoc && aLoc.runs_survived > 0 && aLoc.runs_died === 0 ? aLoc.runs_survived : 0
-                const bStreak = bLoc && bLoc.runs_survived > 0 && bLoc.runs_died === 0 ? bLoc.runs_survived : 0
+                const aStreak = aLoc?.survival_rate != null ? aLoc.current_streak ?? 0 : -1
+                const bStreak = bLoc?.survival_rate != null ? bLoc.current_streak ?? 0 : -1
                 switch (spawnSort) {
                   case 'name': return a.zone.localeCompare(b.zone)
-                  case 'surv': return bSurv - aSurv
+                  case 'surv': return (bLoc?.survival_rate ?? -1) - (aLoc?.survival_rate ?? -1)
                   case 'loot': return (bLoc?.avg_loot ?? -Infinity) - (aLoc?.avg_loot ?? -Infinity)
                   case 'streak': return bStreak - aStreak
                   default: return 0
                 }
               }).map((spawn) => {
                 const loc = currentHeatmap?.locations.find(l => l.location === spawn.zone)
-                const isUnchartedItem = spawn.zone.startsWith('//VCTR.RDCT//')
-                const totalRuns = loc ? loc.runs_survived + loc.runs_died : 0
-                const survRate = totalRuns > 0 ? Math.round(loc!.runs_survived / totalRuns * 100) : null
+                const isUnchartedItem = spawn.zone.startsWith('VCTR//') || spawn.zone.startsWith('//VCTR.RDCT//')
+                const survRate = loc?.survival_rate
                 return (
                   <div
                     key={spawn.id}
@@ -475,21 +480,21 @@ export default function Maps({ selectedMap, variant }: { selectedMap: string; va
                     onMouseLeave={() => setHoveredSpawn(null)}
                   >
                     <p className={`text-2xs uppercase tracking-wider font-bold mb-1.5 ${isUnchartedItem ? 'text-m-cyan' : 'text-m-text'}`}>{spawn.zone}</p>
-                    {loc && totalRuns > 0 && (() => {
-                      const streak = loc.runs_survived > 0 && loc.runs_died === 0 ? loc.runs_survived : 0
+                    {loc && loc.count > 0 && (() => {
+                      const streak = survRate != null ? loc.current_streak : null
                       return (
                         <div className="ml-0 mt-1 space-y-0.5 text-[9px] font-mono">
                           <div className="flex justify-between">
                             <span className="text-m-text-muted">SURVIVE</span>
-                            <span className={survRate !== null && survRate >= 50 ? 'text-m-green' : 'text-m-red'}>{survRate}%</span>
+                            <span className={survRate == null ? 'text-m-text-muted' : survRate >= 50 ? 'text-m-green' : 'text-m-red'}>{survRate != null ? `${survRate}%` : '—'}</span>
                           </div>
                           <div className="flex justify-between">
                             <span className="text-m-text-muted">AVG LOOT</span>
-                            <span className="text-m-yellow">${Math.round(loc!.avg_loot ?? 0).toLocaleString()}</span>
+                            <span className="text-m-yellow">{loc.avg_loot != null ? `$${loc.avg_loot.toLocaleString()}` : '—'}</span>
                           </div>
                           <div className="flex justify-between">
                             <span className="text-m-text-muted">STREAK</span>
-                            <span className={streak > 0 ? 'text-m-green' : 'text-m-text-muted'}>{streak}</span>
+                            <span className={(streak ?? 0) > 0 ? 'text-m-green' : 'text-m-text-muted'}>{streak ?? '—'}</span>
                           </div>
                         </div>
                       )
@@ -516,39 +521,16 @@ export default function Maps({ selectedMap, variant }: { selectedMap: string; va
               <p className="label-tag text-m-green">FAVORITES</p>
             </div>
             <div className="divide-y divide-m-border">
-              <ColStat label="SHELL" value={(() => {
-                const eligibleRuns = mapRuns.filter(r => r.shell_name)
-                if (!eligibleRuns.length) return '—'
-                const counts: Record<string, number> = {}
-                eligibleRuns.forEach(r => { counts[r.shell_name!] = (counts[r.shell_name!] || 0) + 1 })
-                return Object.entries(counts).sort((a, b) => b[1] - a[1])[0][0]
-              })()} />
-              <ColStat label="WEAPON" value={(() => {
-                const eligibleRuns = mapRuns.filter(r => r.primary_weapon)
-                if (!eligibleRuns.length) return '—'
-                const counts: Record<string, number> = {}
-                eligibleRuns.forEach(r => { counts[r.primary_weapon!] = (counts[r.primary_weapon!] || 0) + 1 })
-                return Object.entries(counts).sort((a, b) => b[1] - a[1])[0][0]
-              })()} />
+              <ColStat label="SHELL" value={currentStats?.favorite_shell ?? '—'} />
+              <ColStat label="WEAPON" value={currentStats?.favorite_weapon ?? '—'} />
               <ColStat label="BEST SPAWN" value={(() => {
                 if (!currentHeatmap?.locations.length) return '—'
                 const best = [...currentHeatmap.locations]
-                  .filter(l => l.runs_survived + l.runs_died > 0)
-                  .sort((a, b) => (b.avg_loot ?? 0) - (a.avg_loot ?? 0))[0]
+                  .filter(l => l.avg_loot != null)
+                  .sort((a, b) => b.avg_loot! - a.avg_loot!)[0]
                 return best?.location ?? '—'
               })()} />
-              <ColStat label="SQUAD MATE" value={(() => {
-                const eligibleRuns = mapRuns.filter(r => r.squad_members?.length)
-                if (!eligibleRuns.length) return '—'
-                // Exclude the local player's gamertags (auto-detected from runs)
-                const selfTags = new Set(mapRuns.map(r => r.player_gamertag?.toLowerCase()).filter(Boolean))
-                const counts: Record<string, number> = {}
-                eligibleRuns.forEach(r => r.squad_members?.forEach(m => {
-                  if (m && !selfTags.has(m.toLowerCase())) counts[m] = (counts[m] || 0) + 1
-                }))
-                const entries = Object.entries(counts)
-                return entries.length > 0 ? entries.sort((a, b) => b[1] - a[1])[0][0] : '—'
-              })()} />
+              <ColStat label="SQUAD MATE" value={currentStats?.favorite_squad_mate ?? '—'} />
             </div>
           </div>
 
@@ -558,14 +540,10 @@ export default function Maps({ selectedMap, variant }: { selectedMap: string; va
               <p className="label-tag text-m-green">ECONOMY</p>
             </div>
             <div className="divide-y divide-m-border">
-              <ColStat label="TOTAL LOOT" value={`$${(currentStats?.loot ?? 0).toLocaleString()}`} color="yellow" />
-              <ColStat label="AVG LOOT/RUN" value={`$${(currentStats?.avg_loot ?? 0).toLocaleString()}`} color="yellow" />
-              <ColStat label="BEST RUN" value={(() => {
-                return mapRuns.length > 0 ? `$${Math.max(...mapRuns.map(r => r.loot_value_total)).toLocaleString()}` : '—'
-              })()} color="yellow" />
-              <ColStat label="WORST RUN" value={(() => {
-                return mapRuns.length > 0 ? `$${Math.min(...mapRuns.map(r => r.loot_value_total)).toLocaleString()}` : '—'
-              })()} color="red" />
+              <ColStat label="TOTAL LOOT" value={currentStats?.known_loot ? `$${currentStats.loot.toLocaleString()}` : '—'} color="yellow" />
+              <ColStat label="AVG LOOT/RUN" value={currentStats?.known_loot ? `$${currentStats.avg_loot.toLocaleString()}` : '—'} color="yellow" />
+              <ColStat label="BEST RUN" value={currentStats?.best_loot != null ? `$${currentStats.best_loot.toLocaleString()}` : '—'} color="yellow" />
+              <ColStat label="WORST RUN" value={currentStats?.worst_loot != null ? `$${currentStats.worst_loot.toLocaleString()}` : '—'} color="red" />
             </div>
           </div>
 
@@ -575,10 +553,10 @@ export default function Maps({ selectedMap, variant }: { selectedMap: string; va
               <p className="label-tag text-m-green">COMBAT</p>
             </div>
             <div className="divide-y divide-m-border">
-              <ColStat label="PVE KILLS" value={String(currentStats?.pve_kills ?? 0)} color="green" />
-              <ColStat label="RUNNER KILLS" value={String(currentStats?.pvp_kills ?? 0)} color="cyan" />
-              <ColStat label="DEATHS" value={String(currentStats?.deaths ?? 0)} color={(currentStats?.deaths ?? 0) > 0 ? 'red' : undefined} />
-              <ColStat label="REVIVES" value={String(mapRuns.reduce((sum, r) => sum + (r.crew_revives || 0), 0))} color="green" />
+              <ColStat label="PVE KILLS" value={currentStats?.known_pve_kills ? String(currentStats.pve_kills) : '—'} color="green" />
+              <ColStat label="RUNNER KILLS" value={currentStats?.known_runner_kills ? String(currentStats.pvp_kills) : '—'} color="cyan" />
+              <ColStat label="DEATHS" value={currentStats?.known_deaths ? String(currentStats.deaths) : '—'} color={(currentStats?.deaths ?? 0) > 0 ? 'red' : undefined} />
+              <ColStat label="REVIVES" value={currentStats?.known_revives ? String(currentStats.total_revives) : '—'} color="green" />
             </div>
           </div>
 
@@ -588,16 +566,10 @@ export default function Maps({ selectedMap, variant }: { selectedMap: string; va
               <p className="label-tag text-m-green">TIME</p>
             </div>
             <div className="divide-y divide-m-border">
-              <ColStat label="TOTAL TIME" value={formatDuration(currentStats?.time ?? 0)} color="cyan" />
-              <ColStat label="AVG TIME" value={formatDuration(currentStats?.avg_time ?? 0)} color="cyan" />
-              <ColStat label="LONGEST RUN" value={(() => {
-                const timedRuns = mapRuns.filter(r => r.duration_seconds)
-                return timedRuns.length > 0 ? formatDuration(Math.max(...timedRuns.map(r => r.duration_seconds!))) : '—'
-              })()} color="cyan" />
-              <ColStat label="SHORTEST RUN" value={(() => {
-                const timedRuns = mapRuns.filter(r => r.duration_seconds)
-                return timedRuns.length > 0 ? formatDuration(Math.min(...timedRuns.map(r => r.duration_seconds!))) : '—'
-              })()} />
+              <ColStat label="TOTAL TIME" value={currentStats?.known_time ? formatDuration(currentStats.time) : '—'} color="cyan" />
+              <ColStat label="AVG TIME" value={currentStats?.known_time ? formatDuration(currentStats.avg_time) : '—'} color="cyan" />
+              <ColStat label="LONGEST RUN" value={currentStats?.longest_run != null ? formatDuration(currentStats.longest_run) : '—'} color="cyan" />
+              <ColStat label="SHORTEST RUN" value={currentStats?.shortest_run != null ? formatDuration(currentStats.shortest_run) : '—'} />
             </div>
           </div>
         </div>

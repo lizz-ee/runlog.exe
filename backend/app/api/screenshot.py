@@ -12,6 +12,7 @@ from PIL import Image
 import io
 
 from ..config import settings
+from ..game_profiles import canonical_shell_name, get_game_profile, shell_identity_instructions
 from ..schemas import ParsedScreenshot
 from .. import ai_client
 
@@ -46,16 +47,17 @@ The Marathon post-match screen has 3 tabs — you may see one or more of them:
 Extract all visible match data and return ONLY valid JSON with these fields:
 {
   "survived": true/false (true if "EXFILTRATED" or "Exit Successful" is shown),
-  "kills": number (total of Combatant Eliminations + Runner Eliminations, or 0),
-  "combatant_eliminations": number (PvE kills, 0 if not visible),
-  "runner_eliminations": number (PvP kills, 0 if not visible),
-  "deaths": number (usually 0 if extracted, 1 if died — infer from outcome),
-  "assists": number (crew revives count, 0 if not visible),
+  "kills": number or null (sum only when both kill components are readable),
+  "combatant_eliminations": number or null (PvE kills, null if unreadable),
+  "runner_eliminations": number or null (PvP kills, null if unreadable),
+  "deaths": number or null (derive 0/1 only from an unambiguous outcome),
+  "assists": number or null (only explicitly displayed assists),
+  "crew_revives": number or null (only explicitly displayed Crew Revives),
   "map_name": "string or null",
   "map_variant": "Day" or "Night" only if Dire Marsh and the variant is explicitly shown, otherwise null,
   "duration_seconds": number or null (convert MM:SS Run Time to total seconds),
   "loot_extracted": [{"name": "item name", "value": number}] or null (list visible items from backpack/loadout),
-  "loot_value_total": number (the "Inventory Value" number, 0 if not visible),
+  "loot_value_total": number or null (signed Inventory Value, null if unreadable),
   "runner_name": "string or null" (character class if identifiable),
   "primary_weapon": "string or null" (weapon name from slot 1),
   "secondary_weapon": "string or null" (weapon name from slot 2),
@@ -66,8 +68,13 @@ Extract all visible match data and return ONLY valid JSON with these fields:
   "confidence": "high/medium/low"
 }
 
-If a field is not visible in any screenshot, use null or 0 as appropriate.
+Use null for every field that is not visible or cannot be read confidently.
+Use zero only when a readable zero is actually shown. Crew Revives and assists are distinct.
 Return ONLY the JSON object, no markdown, no explanation."""
+
+
+def screenshot_parse_prompt(profile: dict) -> str:
+    return PARSE_PROMPT + "\n" + shell_identity_instructions(profile)
 
 
 # ── Helpers ──────────────────────────────────────────────────────────
@@ -183,7 +190,8 @@ async def parse_screenshot(files: List[UploadFile] = File(...)):
 
     # Call Claude (CLI or API)
     try:
-        response_text = await _call_claude(saved_paths, PARSE_PROMPT)
+        profile = get_game_profile()
+        response_text = await _call_claude(saved_paths, screenshot_parse_prompt(profile))
     except HTTPException:
         raise
     except Exception as e:
@@ -201,7 +209,9 @@ async def parse_screenshot(files: List[UploadFile] = File(...)):
             detail="Could not parse Claude response as JSON"
         )
 
-    return ParsedScreenshot(**parsed)
+    result = ParsedScreenshot(**parsed)
+    result.runner_name = canonical_shell_name(profile, result.runner_name)
+    return result
 
 
 @router.get("/last-path")

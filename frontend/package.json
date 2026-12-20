@@ -6,18 +6,19 @@
   "description": "Local-first desktop companion for Marathon — AI-powered stats, narratives, and highlight clips",
   "scripts": {
     "dev": "cross-env RUNLOG_DEV=1 vite",
-    "build": "cross-env NODE_ENV=production tsc && cross-env NODE_ENV=production vite build && node scripts/verify-renderer-build.js",
+    "build": "cross-env NODE_ENV=production tsc && cross-env NODE_ENV=production vite build && node scripts/verify-renderer-build.js && node scripts/verify-desktop-boundaries.js && node scripts/verify-backend-auth.js && node scripts/verify-hidden-budget.js",
     "preview": "vite preview",
     "electron": "electron .",
     "electron:dev": "concurrently \"vite\" \"wait-on http://localhost:5173 && electron .\"",
     "verify:package": "node scripts/verify-packaged-app.js",
-    "dist": "npm run build && electron-builder --win && npm run verify:package",
-    "dist:dir": "npm run build && electron-builder --win --dir && npm run verify:package"
+    "runtime:prepare": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-python-runtime.ps1 && powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-media-tools.ps1 && powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-ocr-models.ps1",
+    "dist": "npm run runtime:prepare && npm run build && electron-builder --win --publish never && npm run verify:package",
+    "dist:dir": "npm run runtime:prepare && npm run build && electron-builder --win --dir --publish never && npm run verify:package"
   },
   "dependencies": {
-    "axios": "^1.6.0",
+    "axios": "^1.21.1",
     "date-fns": "^4.1.0",
-    "electron-updater": "^6.3.0",
+    "electron-updater": "^6.8.11",
     "framer-motion": "^12.38.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
@@ -30,13 +31,13 @@
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^6.0.1",
-    "concurrently": "^9.2.1",
+    "concurrently": "^9.2.5",
     "cross-env": "^10.1.0",
-    "electron": "^41.4.0",
-    "electron-builder": "^26.8.1",
+    "electron": "^45.3.2",
+    "electron-builder": "^26.18.0",
     "tailwindcss": "^4.2.4",
     "typescript": "^6.0.3",
-    "vite": "^8.0.10",
+    "vite": "^8.3.8",
     "wait-on": "^9.0.5"
   },
   "main": "electron/main.js",
@@ -53,6 +54,19 @@
     ],
     "extraResources": [
       {
+        "from": ".runtime/python",
+        "to": "python",
+        "filter": ["**/*", "!**/__pycache__/**", "!**/*.pyc"]
+      },
+      {
+        "from": ".runtime/media-tools",
+        "to": "media-tools"
+      },
+      {
+        "from": ".runtime/ocr-models",
+        "to": "ocr-models"
+      },
+      {
         "from": "../backend",
         "to": "backend",
         "filter": [
@@ -61,6 +75,9 @@
           "!**/__pycache__/**",
           "!*.pyc",
           "!media_uploads/**",
+          "!data/**",
+          "!tests/**",
+          "!app/alpha/training_data/**",
           "!runlog.db",
           "!.env",
           "!recorder/target/**",
@@ -87,5 +104,8 @@
       "repo": "runlog.exe"
     },
     "asar": true
+  },
+  "overrides": {
+    "minimatch@>=7.0.0 <11.0.1": "11.0.8"
   }
 }

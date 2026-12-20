@@ -26,7 +26,6 @@ use windows::Storage::Streams::{
 };
 use windows::Storage::{FileAccessMode, StorageFile};
 use windows::System::Threading::{ThreadPool, WorkItemHandler, WorkItemOptions, WorkItemPriority};
-use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::core::{HSTRING, Interface};
 
 use crate::d3d11::SendDirectX;
@@ -146,6 +145,8 @@ pub enum VideoEncoderError {
     FrameSnapshotError(#[from] crate::frame::Error),
     #[error("Encoder snapshot queue is full")]
     FrameBackpressure,
+    #[error("Native encoder failed: {0}")]
+    NativeEncodingError(String),
 }
 
 unsafe impl Send for VideoEncoderError {}
@@ -161,11 +162,6 @@ type AudioFrameReceiver =
 pub enum VideoEncoderSource {
     DirectX { surface: SendDirectX<IDirect3DSurface>, slot: usize, release: SnapshotRelease },
     Buffer((SendDirectX<*const u8>, usize)),
-}
-
-struct SnapshotSlot {
-    texture: ID3D11Texture2D,
-    surface: IDirect3DSurface,
 }
 
 /// The `AudioEncoderSource` enum represents all the types that can be sent to the encoder.
@@ -506,7 +502,7 @@ impl ContainerSettingsSubType {
 }
 
 /// The `VideoEncoder` struct is used to encode video frames and save them to a specified file path.
-pub struct VideoEncoder {
+struct WinRtVideoEncoder {
     first_timestamp: Option<TimeSpan>,
     frame_sender: mpsc::Sender<Option<(VideoEncoderSource, TimeSpan)>>,
     audio_sender: mpsc::Sender<Option<(AudioEncoderSource, TimeSpan)>>,
@@ -517,52 +513,11 @@ pub struct VideoEncoder {
     frame_notify: Arc<(Mutex<bool>, Condvar)>,
     audio_notify: Arc<(Mutex<bool>, Condvar)>,
     error_notify: Arc<AtomicBool>,
-    snapshot_slots: Vec<SnapshotSlot>,
-    snapshot_release: SnapshotRelease,
     is_video_disabled: bool,
     is_audio_disabled: bool,
 }
 
-impl VideoEncoder {
-    /// Copy the current WGC texture into a retained GPU texture. WGC's frame
-    /// pool reuses its own surface as soon as the capture callback returns,
-    /// while Media Foundation consumes samples asynchronously. Passing the WGC
-    /// surface directly therefore lets later captures overwrite frames that
-    /// have not been encoded yet (visible as multi-second freezes/jumps).
-    ///
-    /// A small recycled GPU texture pool gives each in-flight sample stable
-    /// pixels without a CPU readback. Slots return through MediaStreamSample's
-    /// Processed event once the hardware encoder is done with them.
-    fn snapshot_frame(
-        &mut self,
-        frame: &Frame,
-    ) -> Result<(usize, IDirect3DSurface), VideoEncoderError> {
-        // Never wait inside WGC's FrameArrived callback. Blocking that callback
-        // prevents the frame pool from returning new game frames and
-        // produces a nominal 60 FPS file containing only one real frame every
-        // few seconds. Eight retained 4K textures bound worst-case VRAM while
-        // giving Media Foundation enough asynchronous pipeline headroom.
-        const SNAPSHOT_POOL_LIMIT: usize = 8;
-
-        let mut available = self.snapshot_release.0.lock();
-        let slot = available.pop_front();
-        drop(available);
-
-        let slot = if let Some(slot) = slot {
-            frame.copy_to_encoder_snapshot(&self.snapshot_slots[slot].texture);
-            slot
-        } else if self.snapshot_slots.len() < SNAPSHOT_POOL_LIMIT {
-            let (texture, surface) = frame.create_encoder_snapshot()?;
-            let slot = self.snapshot_slots.len();
-            self.snapshot_slots.push(SnapshotSlot { texture, surface });
-            slot
-        } else {
-            return Err(VideoEncoderError::FrameBackpressure);
-        };
-
-        Ok((slot, self.snapshot_slots[slot].surface.clone()))
-    }
-
+impl WinRtVideoEncoder {
     /// Feed Media Foundation from Windows' worker pool. `SampleRequested` is
     /// an event callback; blocking it on `Receiver::recv` can stall the whole
     /// media pipeline and, in turn, the WGC callback that submits frames.
@@ -668,21 +623,33 @@ impl VideoEncoder {
                                         )
                                     }
                                 };
-                                // The original encoder synchronously held the
-                                // WGC callback until SetSample completed, then
-                                // returned that WGC surface to its frame pool.
-                                // We preserve the same lifetime boundary for
-                                // our copied texture, but release only this
-                                // private snapshot slot. This keeps capture
-                                // asynchronous without relying on Processed,
-                                // which MediaTranscoder may defer until drain.
-                                let set_result = request_clone.SetSample(&sample);
+                                // SetSample transfers the sample to an asynchronous
+                                // pipeline. Its return does not release the surface.
+                                // Only Processed establishes the documented reuse
+                                // boundary for a retained GPU texture.
                                 if let Some((slot, release)) = snapshot_to_release {
-                                    let (lock, cvar) = &*release;
-                                    lock.lock().push_back(slot);
-                                    cvar.notify_one();
+                                    let returned = Arc::new(AtomicBool::new(false));
+                                    let processed_returned = returned.clone();
+                                    let processed_release = release.clone();
+                                    sample.Processed(&TypedEventHandler::new(move |_, _| {
+                                        if !processed_returned.swap(true, atomic::Ordering::AcqRel) {
+                                            let (lock, cvar) = &*processed_release;
+                                            lock.lock().push_back(slot);
+                                            cvar.notify_one();
+                                        }
+                                        Ok(())
+                                    }))?;
+                                    if let Err(error) = request_clone.SetSample(&sample) {
+                                        if !returned.swap(true, atomic::Ordering::AcqRel) {
+                                            let (lock, cvar) = &*release;
+                                            lock.lock().push_back(slot);
+                                            cvar.notify_one();
+                                        }
+                                        return Err(error);
+                                    }
+                                } else {
+                                    request_clone.SetSample(&sample)?;
                                 }
-                                set_result?;
                             }
                             Ok(None) | Err(_) => request_clone.SetSample(None)?,
                         }
@@ -809,19 +776,21 @@ impl VideoEncoder {
         let error_notify = Arc::new(AtomicBool::new(false));
         let transcode_thread = thread::spawn({
             let error_notify = error_notify.clone();
+            let frame_notify = frame_notify.clone();
+            let audio_notify = audio_notify.clone();
 
             move || -> Result<(), VideoEncoderError> {
-                let result = transcode.TranscodeAsync();
-
+                let result = transcode.TranscodeAsync().and_then(|operation| operation.get());
                 if result.is_err() {
-                    error_notify.store(true, atomic::Ordering::Relaxed);
+                    error_notify.store(true, atomic::Ordering::Release);
+                    for notification in [&frame_notify, &audio_notify] {
+                        let (lock, ready) = &**notification;
+                        *lock.lock() = true;
+                        ready.notify_all();
+                    }
                 }
-
-                result?.get()?;
-
                 drop(media_transcoder);
-
-                Ok(())
+                result.map_err(VideoEncoderError::from)
             }
         });
 
@@ -836,8 +805,6 @@ impl VideoEncoder {
             frame_notify,
             audio_notify,
             error_notify,
-            snapshot_slots: Vec::new(),
-            snapshot_release: Arc::new((Mutex::new(VecDeque::new()), Condvar::new())),
             is_video_disabled,
             is_audio_disabled,
         })
@@ -939,19 +906,21 @@ impl VideoEncoder {
         let error_notify = Arc::new(AtomicBool::new(false));
         let transcode_thread = thread::spawn({
             let error_notify = error_notify.clone();
+            let frame_notify = frame_notify.clone();
+            let audio_notify = audio_notify.clone();
 
             move || -> Result<(), VideoEncoderError> {
-                let result = transcode.TranscodeAsync();
-
+                let result = transcode.TranscodeAsync().and_then(|operation| operation.get());
                 if result.is_err() {
-                    error_notify.store(true, atomic::Ordering::Relaxed);
+                    error_notify.store(true, atomic::Ordering::Release);
+                    for notification in [&frame_notify, &audio_notify] {
+                        let (lock, ready) = &**notification;
+                        *lock.lock() = true;
+                        ready.notify_all();
+                    }
                 }
-
-                result?.get()?;
-
                 drop(media_transcoder);
-
-                Ok(())
+                result.map_err(VideoEncoderError::from)
             }
         });
 
@@ -966,8 +935,6 @@ impl VideoEncoder {
             frame_notify,
             audio_notify,
             error_notify,
-            snapshot_slots: Vec::new(),
-            snapshot_release: Arc::new((Mutex::new(VecDeque::new()), Condvar::new())),
             is_video_disabled,
             is_audio_disabled,
         })
@@ -985,53 +952,12 @@ impl VideoEncoder {
     /// if an error occurs.
     #[inline]
     pub fn send_frame(&mut self, frame: &mut Frame) -> Result<(), VideoEncoderError> {
-        if self.is_video_disabled {
-            return Err(VideoEncoderError::VideoDisabled);
-        }
-
-        let timestamp = match self.first_timestamp {
-            Some(timestamp) => {
-                TimeSpan { Duration: frame.timestamp().Duration - timestamp.Duration }
-            }
-            None => {
-                let timestamp = frame.timestamp();
-                self.first_timestamp = Some(timestamp);
-                TimeSpan { Duration: 0 }
-            }
-        };
-
-        let (slot, surface) = self.snapshot_frame(frame)?;
-        let payload = Some((
-            VideoEncoderSource::DirectX {
-                surface: SendDirectX::new(surface),
-                slot,
-                release: self.snapshot_release.clone(),
-            },
-            timestamp,
-        ));
-        if let Err(error) = self.frame_sender.send(payload) {
-            // Media Foundation has already stopped asking for samples. Return
-            // the retained GPU slot before surfacing the channel error, or
-            // repeated start/stop failures would permanently exhaust the pool.
-            if let Some((
-                VideoEncoderSource::DirectX { slot, release, .. },
-                _,
-            )) = &error.0
-            {
-                let (lock, cvar) = &**release;
-                lock.lock().push_back(*slot);
-                cvar.notify_one();
-            }
-            return Err(error.into());
-        }
-
-        if self.error_notify.load(atomic::Ordering::Relaxed) {
-            if let Some(transcode_thread) = self.transcode_thread.take() {
-                transcode_thread.join().expect("Failed to join transcode thread")?;
-            }
-        }
-
-        Ok(())
+        if self.is_video_disabled { return Err(VideoEncoderError::VideoDisabled); }
+        let timestamp = frame.timestamp().Duration;
+        let mut buffer = frame.buffer()?;
+        // General WinRT stream/container modes use an owned byte buffer. Their
+        // MediaTranscoder does not provide live GPU sample-release callbacks.
+        self.send_frame_buffer(buffer.as_nopadding_buffer()?, timestamp)
     }
 
     /// Sends a video frame with audio to the video encoder for encoding.
@@ -1051,72 +977,12 @@ impl VideoEncoder {
         frame: &mut Frame,
         audio_buffer: &[u8],
     ) -> Result<(), VideoEncoderError> {
-        if self.is_video_disabled {
-            return Err(VideoEncoderError::VideoDisabled);
-        }
-
-        if self.is_audio_disabled {
-            return Err(VideoEncoderError::AudioDisabled);
-        }
-
-        let timestamp = match self.first_timestamp {
-            Some(timestamp) => {
-                TimeSpan { Duration: frame.timestamp().Duration - timestamp.Duration }
-            }
-            None => {
-                let timestamp = frame.timestamp();
-                self.first_timestamp = Some(timestamp);
-                TimeSpan { Duration: 0 }
-            }
-        };
-
-        let (slot, surface) = self.snapshot_frame(frame)?;
-        self.frame_sender.send(Some((
-            VideoEncoderSource::DirectX {
-                surface: SendDirectX::new(surface),
-                slot,
-                release: self.snapshot_release.clone(),
-            },
-            timestamp,
-        )))?;
-
-        let (lock, cvar) = &*self.frame_notify;
-        let mut processed = lock.lock();
-        if !*processed {
-            cvar.wait(&mut processed);
-        }
-        *processed = false;
-        drop(processed);
-
-        if self.error_notify.load(atomic::Ordering::Relaxed) {
-            if let Some(transcode_thread) = self.transcode_thread.take() {
-                transcode_thread.join().expect("Failed to join transcode thread")?;
-            }
-        }
-
-        self.audio_sender.send(Some((
-            AudioEncoderSource::Buffer((
-                SendDirectX::new(audio_buffer.as_ptr()),
-                audio_buffer.len(),
-            )),
-            timestamp,
-        )))?;
-
-        let (lock, cvar) = &*self.audio_notify;
-        let mut processed = lock.lock();
-        if !*processed {
-            cvar.wait(&mut processed);
-        }
-        *processed = false;
-        drop(processed);
-
-        if self.error_notify.load(atomic::Ordering::Relaxed) {
-            if let Some(transcode_thread) = self.transcode_thread.take() {
-                transcode_thread.join().expect("Failed to join transcode thread")?;
-            }
-        }
-
-        Ok(())
+        if self.is_video_disabled { return Err(VideoEncoderError::VideoDisabled); }
+        if self.is_audio_disabled { return Err(VideoEncoderError::AudioDisabled); }
+        let timestamp = frame.timestamp().Duration;
+        let mut buffer = frame.buffer()?;
+        self.send_frame_buffer(buffer.as_nopadding_buffer()?, timestamp)?;
+        self.send_audio_buffer(audio_buffer, timestamp)
     }
 
     /// Sends a video frame to the video encoder for encoding.
@@ -1157,7 +1023,7 @@ impl VideoEncoder {
 
         let (lock, cvar) = &*self.frame_notify;
         let mut processed = lock.lock();
-        if !*processed {
+        while !*processed && !self.error_notify.load(atomic::Ordering::Acquire) {
             cvar.wait(&mut processed);
         }
         *processed = false;
@@ -1210,7 +1076,7 @@ impl VideoEncoder {
 
         let (lock, cvar) = &*self.audio_notify;
         let mut processed = lock.lock();
-        if !*processed {
+        while !*processed && !self.error_notify.load(atomic::Ordering::Acquire) {
             cvar.wait(&mut processed);
         }
         *processed = false;
@@ -1247,10 +1113,11 @@ impl VideoEncoder {
     }
 }
 
-impl Drop for VideoEncoder {
+impl Drop for WinRtVideoEncoder {
     #[inline]
     fn drop(&mut self) {
         let _ = self.frame_sender.send(None);
+        let _ = self.audio_sender.send(None);
 
         if let Some(transcode_thread) = self.transcode_thread.take() {
             let _ = transcode_thread.join();
@@ -1259,4 +1126,925 @@ impl Drop for VideoEncoder {
 }
 
 #[allow(clippy::non_send_fields_in_send_ty)]
+unsafe impl Send for WinRtVideoEncoder {}
+
+
+/// File video capture uses tracked Media Foundation samples. Other public
+/// encoding modes keep their existing WinRT implementation.
+pub struct VideoEncoder {
+    inner: EncoderBackend,
+}
+
+enum EncoderBackend {
+    Tracked(tracked_encoder::TrackedEncoder),
+    WinRt(WinRtVideoEncoder),
+}
+
+impl VideoEncoder {
+    pub fn new<P: AsRef<Path>>(
+        video: VideoSettingsBuilder,
+        audio: AudioSettingsBuilder,
+        container: ContainerSettingsBuilder,
+        path: P,
+    ) -> Result<Self, VideoEncoderError> {
+        let inner = if !video.disabled
+            && audio.disabled
+            && container.sub_type == ContainerSettingsSubType::MPEG4
+            && matches!(
+                video.sub_type,
+                VideoSettingsSubType::H264 | VideoSettingsSubType::HEVC
+            ) {
+            EncoderBackend::Tracked(tracked_encoder::TrackedEncoder::new(video, path.as_ref())?)
+        } else {
+            EncoderBackend::WinRt(WinRtVideoEncoder::new(video, audio, container, path)?)
+        };
+        Ok(Self { inner })
+    }
+
+    pub fn new_from_stream(
+        video: VideoSettingsBuilder,
+        audio: AudioSettingsBuilder,
+        container: ContainerSettingsBuilder,
+        stream: IRandomAccessStream,
+    ) -> Result<Self, VideoEncoderError> {
+        Ok(Self {
+            inner: EncoderBackend::WinRt(WinRtVideoEncoder::new_from_stream(
+                video, audio, container, stream,
+            )?),
+        })
+    }
+
+    pub fn send_frame(&mut self, frame: &mut Frame) -> Result<(), VideoEncoderError> {
+        match &mut self.inner {
+            EncoderBackend::Tracked(encoder) => encoder.send_frame(frame),
+            EncoderBackend::WinRt(encoder) => encoder.send_frame(frame),
+        }
+    }
+
+    pub fn send_frame_with_audio(
+        &mut self,
+        frame: &mut Frame,
+        audio: &[u8],
+    ) -> Result<(), VideoEncoderError> {
+        match &mut self.inner {
+            EncoderBackend::Tracked(_) => Err(VideoEncoderError::AudioDisabled),
+            EncoderBackend::WinRt(encoder) => encoder.send_frame_with_audio(frame, audio),
+        }
+    }
+
+    pub fn send_frame_buffer(
+        &mut self,
+        buffer: &[u8],
+        timestamp: i64,
+    ) -> Result<(), VideoEncoderError> {
+        match &mut self.inner {
+            EncoderBackend::Tracked(encoder) => encoder.send_frame_buffer(buffer, timestamp),
+            EncoderBackend::WinRt(encoder) => encoder.send_frame_buffer(buffer, timestamp),
+        }
+    }
+
+    pub fn send_audio_buffer(
+        &mut self,
+        buffer: &[u8],
+        timestamp: i64,
+    ) -> Result<(), VideoEncoderError> {
+        match &mut self.inner {
+            EncoderBackend::Tracked(_) => Err(VideoEncoderError::AudioDisabled),
+            EncoderBackend::WinRt(encoder) => encoder.send_audio_buffer(buffer, timestamp),
+        }
+    }
+
+    pub fn finish(self) -> Result<(), VideoEncoderError> {
+        match self.inner {
+            EncoderBackend::Tracked(encoder) => encoder.finish(),
+            EncoderBackend::WinRt(encoder) => encoder.finish(),
+        }
+    }
+}
+
 unsafe impl Send for VideoEncoder {}
+
+mod tracked_encoder {
+    use super::*;
+    use std::mem::ManuallyDrop;
+    use std::time::Duration;
+    use windows::core::{IUnknown, PCWSTR};
+    use windows::Win32::Foundation::{E_NOTIMPL, RECT};
+    use windows::Win32::Graphics::Direct3D11::*;
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    };
+    use windows::Win32::Graphics::Dxgi::IDXGISurface;
+    use windows::Win32::Media::MediaFoundation::*;
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+    use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11SurfaceFromDXGISurface;
+
+    const POOL_LIMIT: usize = 8;
+
+    struct Configuration {
+        path: std::path::PathBuf,
+        width: u32,
+        height: u32,
+        input_width: u32,
+        input_height: u32,
+        frame_rate: u32,
+        bitrate: u32,
+        subtype: VideoSettingsSubType,
+    }
+
+    struct Slot {
+        texture: ID3D11Texture2D,
+        view: ID3D11VideoProcessorOutputView,
+    }
+
+    struct Lease {
+        index: usize,
+        release: SnapshotRelease,
+        returned: AtomicBool,
+    }
+
+    impl Lease {
+        fn return_slot(&self) {
+            if !self.returned.swap(true, atomic::Ordering::AcqRel) {
+                let (available, ready) = &*self.release;
+                available.lock().push_back(self.index);
+                ready.notify_one();
+            }
+        }
+    }
+
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            self.return_slot();
+        }
+    }
+
+    #[windows::core::implement(IMFAsyncCallback)]
+    struct SampleReleased {
+        lease: Arc<Lease>,
+    }
+
+    impl IMFAsyncCallback_Impl for SampleReleased_Impl {
+        fn GetParameters(&self, _: *mut u32, _: *mut u32) -> windows::core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn Invoke(&self, _: windows::core::Ref<'_, IMFAsyncResult>) -> windows::core::Result<()> {
+            self.lease.return_slot();
+            Ok(())
+        }
+    }
+
+    struct PendingFrame {
+        texture: SendDirectX<ID3D11Texture2D>,
+        lease: Arc<Lease>,
+        timestamp: i64,
+        duration: i64,
+    }
+
+    struct VideoProcessor {
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        video_device: ID3D11VideoDevice,
+        video_context: ID3D11VideoContext,
+        enumerator: ID3D11VideoProcessorEnumerator,
+        processor: ID3D11VideoProcessor,
+    }
+
+    impl VideoProcessor {
+        fn new(device: ID3D11Device, config: &Configuration) -> Result<Self, VideoEncoderError> {
+            unsafe {
+                let context = device.GetImmediateContext()?;
+                let protected: ID3D11Multithread = context.cast()?;
+                let _ = protected.SetMultithreadProtected(true);
+                let video_device: ID3D11VideoDevice = device.cast()?;
+                let video_context: ID3D11VideoContext = context.cast()?;
+                let description = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                    InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                    InputFrameRate: DXGI_RATIONAL {
+                        Numerator: config.frame_rate,
+                        Denominator: 1,
+                    },
+                    InputWidth: config.input_width,
+                    InputHeight: config.input_height,
+                    OutputFrameRate: DXGI_RATIONAL {
+                        Numerator: config.frame_rate,
+                        Denominator: 1,
+                    },
+                    OutputWidth: config.width,
+                    OutputHeight: config.height,
+                    Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+                };
+                let enumerator = video_device.CreateVideoProcessorEnumerator(&description)?;
+                let processor = video_device.CreateVideoProcessor(&enumerator, 0)?;
+                let source = RECT {
+                    left: 0,
+                    top: 0,
+                    right: config.input_width as i32,
+                    bottom: config.input_height as i32,
+                };
+                let destination = RECT {
+                    left: 0,
+                    top: 0,
+                    right: config.width as i32,
+                    bottom: config.height as i32,
+                };
+                video_context.VideoProcessorSetStreamFrameFormat(
+                    &processor,
+                    0,
+                    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                );
+                video_context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&source));
+                video_context.VideoProcessorSetStreamDestRect(
+                    &processor,
+                    0,
+                    true,
+                    Some(&destination),
+                );
+                video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+                Ok(Self {
+                    device,
+                    context,
+                    video_device,
+                    video_context,
+                    enumerator,
+                    processor,
+                })
+            }
+        }
+
+        fn allocate(&self, config: &Configuration) -> Result<Slot, VideoEncoderError> {
+            unsafe {
+                let description = D3D11_TEXTURE2D_DESC {
+                    Width: config.width,
+                    Height: config.height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_NV12,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                    ..Default::default()
+                };
+                let mut texture = None;
+                self.device
+                    .CreateTexture2D(&description, None, Some(&mut texture))?;
+                let texture = texture.unwrap();
+                let description = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                    ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                    },
+                };
+                let mut view = None;
+                self.video_device.CreateVideoProcessorOutputView(
+                    &texture,
+                    &self.enumerator,
+                    &description,
+                    Some(&mut view),
+                )?;
+                Ok(Slot {
+                    texture,
+                    view: view.unwrap(),
+                })
+            }
+        }
+
+        fn convert(
+            &self,
+            source: &ID3D11Texture2D,
+            destination: &Slot,
+        ) -> Result<(), VideoEncoderError> {
+            unsafe {
+                let description = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                    FourCC: 0,
+                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_VPIV {
+                            MipSlice: 0,
+                            ArraySlice: 0,
+                        },
+                    },
+                };
+                let mut view = None;
+                self.video_device.CreateVideoProcessorInputView(
+                    source,
+                    &self.enumerator,
+                    &description,
+                    Some(&mut view),
+                )?;
+                let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                    Enable: true.into(),
+                    pInputSurface: ManuallyDrop::new(view),
+                    ..Default::default()
+                };
+                let result = self.video_context.VideoProcessorBlt(
+                    &self.processor,
+                    &destination.view,
+                    0,
+                    std::slice::from_ref(&stream),
+                );
+                ManuallyDrop::drop(&mut stream.pInputSurface);
+                result?;
+                Ok(())
+            }
+        }
+    }
+
+    struct MediaRuntime;
+    impl MediaRuntime {
+        fn initialize() -> Result<Self, VideoEncoderError> {
+            unsafe {
+                CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+                if let Err(error) = MFStartup(MF_VERSION, MFSTARTUP_FULL) {
+                    CoUninitialize();
+                    return Err(error.into());
+                }
+            }
+            Ok(Self)
+        }
+    }
+    impl Drop for MediaRuntime {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = MFShutdown();
+                CoUninitialize();
+            }
+        }
+    }
+
+    fn create_writer(
+        config: &Configuration,
+        device: &ID3D11Device,
+    ) -> Result<(IMFSinkWriter, u32), VideoEncoderError> {
+        unsafe {
+            let mut token = 0;
+            let mut manager = None;
+            MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+            let manager = manager.unwrap();
+            manager.ResetDevice(device, token)?;
+            let mut attributes = None;
+            MFCreateAttributes(&mut attributes, 4)?;
+            let attributes = attributes.unwrap();
+            attributes.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, &manager)?;
+            attributes.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+            attributes.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
+            attributes.SetUINT32(&MF_LOW_LATENCY, 1)?;
+            let wide: Vec<u16> = config
+                .path
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            let writer = MFCreateSinkWriterFromURL(
+                PCWSTR(wide.as_ptr()),
+                None::<&IMFByteStream>,
+                &attributes,
+            )?;
+            let output = MFCreateMediaType()?;
+            output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            output.SetGUID(
+                &MF_MT_SUBTYPE,
+                if config.subtype == VideoSettingsSubType::HEVC {
+                    &MFVideoFormat_HEVC
+                } else {
+                    &MFVideoFormat_H264
+                },
+            )?;
+            output.SetUINT32(&MF_MT_AVG_BITRATE, config.bitrate)?;
+            output.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            output.SetUINT64(
+                &MF_MT_FRAME_SIZE,
+                (u64::from(config.width) << 32) | u64::from(config.height),
+            )?;
+            output.SetUINT64(&MF_MT_FRAME_RATE, (u64::from(config.frame_rate) << 32) | 1)?;
+            output.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
+            let stream = writer.AddStream(&output)?;
+            let input = MFCreateMediaType()?;
+            input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            input.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+            input.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            input.SetUINT64(
+                &MF_MT_FRAME_SIZE,
+                (u64::from(config.width) << 32) | u64::from(config.height),
+            )?;
+            input.SetUINT64(&MF_MT_FRAME_RATE, (u64::from(config.frame_rate) << 32) | 1)?;
+            input.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
+            writer.SetInputMediaType(stream, &input, None::<&IMFAttributes>)?;
+            writer.BeginWriting()?;
+            Ok((writer, stream))
+        }
+    }
+
+    pub(super) struct TrackedEncoder {
+        config: Configuration,
+        processor: Option<VideoProcessor>,
+        slots: Vec<Slot>,
+        release: SnapshotRelease,
+        sender: Option<mpsc::SyncSender<Option<PendingFrame>>>,
+        worker: Option<JoinHandle<Result<(), VideoEncoderError>>>,
+        failed: Arc<AtomicBool>,
+        first_timestamp: Option<i64>,
+    }
+
+    impl TrackedEncoder {
+        pub(super) fn new(
+            settings: VideoSettingsBuilder,
+            path: &Path,
+        ) -> Result<Self, VideoEncoderError> {
+            if settings.width == 0
+                || settings.height == 0
+                || settings.width % 2 != 0
+                || settings.height % 2 != 0
+            {
+                return Err(VideoEncoderError::NativeEncodingError(
+                    "Encoded video requires positive even dimensions".into(),
+                ));
+            }
+            File::create(path)?;
+            Ok(Self {
+                config: Configuration {
+                    path: fs::canonicalize(path)?,
+                    width: settings.width,
+                    height: settings.height,
+                    input_width: settings.input_width,
+                    input_height: settings.input_height,
+                    frame_rate: settings.frame_rate.max(1),
+                    bitrate: settings.bitrate,
+                    subtype: settings.sub_type,
+                },
+                processor: None,
+                slots: Vec::new(),
+                release: Arc::new((Mutex::new(VecDeque::new()), Condvar::new())),
+                sender: None,
+                worker: None,
+                failed: Arc::new(AtomicBool::new(false)),
+                first_timestamp: None,
+            })
+        }
+
+        fn initialize(&mut self, frame: &Frame) -> Result<(), VideoEncoderError> {
+            let device: ID3D11Device = unsafe { frame.as_raw_texture().GetDevice()? };
+            self.processor = Some(VideoProcessor::new(device.clone(), &self.config)?);
+            let config = Configuration {
+                path: self.config.path.clone(),
+                width: self.config.width,
+                height: self.config.height,
+                input_width: self.config.input_width,
+                input_height: self.config.input_height,
+                frame_rate: self.config.frame_rate,
+                bitrate: self.config.bitrate,
+                subtype: self.config.subtype,
+            };
+            let (sender, receiver) = mpsc::sync_channel::<Option<PendingFrame>>(POOL_LIMIT);
+            let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
+            let failed = self.failed.clone();
+            let device = SendDirectX::new(device);
+            self.worker = Some(thread::spawn(move || {
+                let result: Result<(), VideoEncoderError> = (|| {
+                    let runtime = MediaRuntime::initialize()?;
+                    let (writer, stream) = create_writer(&config, &device.0)?;
+                    let _ = ready_sender.send(Ok::<(), String>(()));
+                    while let Ok(Some(frame)) = receiver.recv() {
+                        unsafe {
+                            let sample = MFCreateVideoSampleFromSurface(None::<&IUnknown>)?;
+                            let buffer = MFCreateDXGISurfaceBuffer(
+                                &ID3D11Texture2D::IID,
+                                &frame.texture.0,
+                                0,
+                                false,
+                            )?;
+                            buffer.SetCurrentLength(buffer.GetMaxLength()?)?;
+                            sample.AddBuffer(&buffer)?;
+                            sample.SetSampleTime(frame.timestamp)?;
+                            sample.SetSampleDuration(frame.duration)?;
+                            let tracked: IMFTrackedSample = sample.cast()?;
+                            let callback: IMFAsyncCallback =
+                                SampleReleased { lease: frame.lease }.into();
+                            tracked.SetAllocator(&callback, None::<&IUnknown>)?;
+                            writer.WriteSample(stream, &sample).map_err(|error| {
+                                VideoEncoderError::NativeEncodingError(format!(
+                                    "Write GPU sample: {error}"
+                                ))
+                            })?;
+                        }
+                    }
+                    unsafe {
+                        writer.Finalize()?;
+                    }
+                    drop(writer);
+                    drop(runtime);
+                    Ok(())
+                })();
+                if let Err(ref error) = result {
+                    failed.store(true, atomic::Ordering::Release);
+                    let _ = ready_sender.send(Err(error.to_string()));
+                }
+                result
+            }));
+            self.sender = Some(sender);
+            match ready_receiver.recv_timeout(Duration::from_secs(8)) {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(message)) => Err(VideoEncoderError::NativeEncodingError(message)),
+                Err(error) => Err(VideoEncoderError::NativeEncodingError(format!(
+                    "Encoder initialization did not complete: {error}"
+                ))),
+            }
+        }
+
+        pub(super) fn send_frame(&mut self, frame: &mut Frame) -> Result<(), VideoEncoderError> {
+            if self.failed.load(atomic::Ordering::Acquire) {
+                return Err(VideoEncoderError::NativeEncodingError(
+                    "Encoder worker stopped after an encoding error".into(),
+                ));
+            }
+            if frame.width() != self.config.input_width
+                || frame.height() != self.config.input_height
+            {
+                return Err(VideoEncoderError::NativeEncodingError(
+                    "Capture geometry changed".into(),
+                ));
+            }
+            if self.sender.is_none() {
+                self.initialize(frame)?;
+            }
+            let processor = self.processor.as_ref().unwrap();
+            let device: ID3D11Device = unsafe { frame.as_raw_texture().GetDevice()? };
+            if device != processor.device {
+                return Err(VideoEncoderError::NativeEncodingError(
+                    "Capture device changed".into(),
+                ));
+            }
+            let reusable = self.release.0.lock().pop_front();
+            let index = if let Some(index) = reusable {
+                index
+            } else if self.slots.len() < POOL_LIMIT {
+                self.slots.push(processor.allocate(&self.config)?);
+                self.slots.len() - 1
+            } else {
+                return Err(VideoEncoderError::FrameBackpressure);
+            };
+            let lease = Arc::new(Lease {
+                index,
+                release: self.release.clone(),
+                returned: AtomicBool::new(false),
+            });
+            processor.convert(unsafe { frame.as_raw_texture() }, &self.slots[index])?;
+            let source_time = frame.timestamp().Duration;
+            let first = *self.first_timestamp.get_or_insert(source_time);
+            let frame = PendingFrame {
+                texture: SendDirectX::new(self.slots[index].texture.clone()),
+                lease,
+                timestamp: source_time - first,
+                duration: 10_000_000 / i64::from(self.config.frame_rate),
+            };
+            self.sender
+                .as_ref()
+                .unwrap()
+                .try_send(Some(frame))
+                .map_err(|error| match error {
+                    mpsc::TrySendError::Full(_) => VideoEncoderError::FrameBackpressure,
+                    mpsc::TrySendError::Disconnected(_) => {
+                        VideoEncoderError::NativeEncodingError("Encoder worker disconnected".into())
+                    }
+                })
+        }
+
+        pub(super) fn send_frame_buffer(
+            &mut self,
+            bytes: &[u8],
+            timestamp: i64,
+        ) -> Result<(), VideoEncoderError> {
+            let width = self.config.input_width as usize;
+            let height = self.config.input_height as usize;
+            if bytes.len() != width * height * 4 {
+                return Err(VideoEncoderError::NativeEncodingError(
+                    "Invalid BGRA buffer size".into(),
+                ));
+            }
+            let (device, context) = if let Some(processor) = &self.processor {
+                (processor.device.clone(), processor.context.clone())
+            } else {
+                crate::d3d11::create_d3d_device()
+                    .map_err(|error| VideoEncoderError::NativeEncodingError(error.to_string()))?
+            };
+            let mut top_down = Vec::with_capacity(bytes.len());
+            for row in bytes.chunks_exact(width * 4).rev() {
+                top_down.extend_from_slice(row);
+            }
+            unsafe {
+                let description = D3D11_TEXTURE2D_DESC {
+                    Width: width as u32,
+                    Height: height as u32,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+                    ..Default::default()
+                };
+                let data = D3D11_SUBRESOURCE_DATA {
+                    pSysMem: top_down.as_ptr().cast(),
+                    SysMemPitch: (width * 4) as u32,
+                    SysMemSlicePitch: 0,
+                };
+                let mut texture = None;
+                device.CreateTexture2D(&description, Some(&data), Some(&mut texture))?;
+                let texture = texture.unwrap();
+                let dxgi: IDXGISurface = texture.cast()?;
+                let surface: IDirect3DSurface =
+                    CreateDirect3D11SurfaceFromDXGISurface(&dxgi)?.cast()?;
+                let mut buffer = Vec::new();
+                let mut frame = Frame::new(
+                    &device,
+                    surface,
+                    texture,
+                    TimeSpan {
+                        Duration: timestamp,
+                    },
+                    &context,
+                    &mut buffer,
+                    width as u32,
+                    height as u32,
+                    ColorFormat::Bgra8,
+                    None,
+                );
+                self.send_frame(&mut frame)
+            }
+        }
+
+        pub(super) fn finish(mut self) -> Result<(), VideoEncoderError> {
+            if let Some(sender) = self.sender.take() {
+                let _ = sender.send(None);
+            }
+            if let Some(worker) = self.worker.take() {
+                return worker.join().map_err(|_| {
+                    VideoEncoderError::NativeEncodingError("Encoder worker panicked".into())
+                })?;
+            }
+            Err(VideoEncoderError::NativeEncodingError(
+                "Recording did not receive a frame".into(),
+            ))
+        }
+    }
+
+    impl Drop for TrackedEncoder {
+        fn drop(&mut self) {
+            if let Some(sender) = self.sender.take() {
+                let _ = sender.send(None);
+            }
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod native_tests {
+    use super::*;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use windows::Win32::Graphics::Direct3D11::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::IDXGISurface;
+    use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11SurfaceFromDXGISurface;
+    use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+
+    #[test]
+    fn synthetic_gpu_frames_recycle_only_after_processing() {
+        assert_numbered_frames(VideoSettingsSubType::H264, 640, 360, 48);
+    }
+
+    #[test]
+    fn synthetic_hevc_gpu_frames_keep_their_numbered_pixels() {
+        assert_numbered_frames(VideoSettingsSubType::HEVC, 640, 360, 48);
+    }
+
+    #[test]
+    fn sustained_gpu_scaling_keeps_numbered_pixels_and_output_geometry() {
+        assert_numbered_frames(VideoSettingsSubType::H264, 320, 180, 240);
+    }
+
+    fn assert_numbered_frames(
+        codec: VideoSettingsSubType,
+        output_width: u32,
+        output_height: u32,
+        frame_count: i64,
+    ) {
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED) }
+            .expect("Initialize WinRT for generated frames");
+        let (device, context) =
+            crate::d3d11::create_d3d_device().expect("Create isolated D3D11 device");
+        let multithread: ID3D11Multithread = context.cast().unwrap();
+        let _ = unsafe { multithread.SetMultithreadProtected(true) };
+        let descriptor = D3D11_TEXTURE2D_DESC {
+            Width: 640,
+            Height: 360,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+            MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
+            ..Default::default()
+        };
+        let mut texture = None;
+        unsafe { device.CreateTexture2D(&descriptor, None, Some(&mut texture)) }.unwrap();
+        let texture = texture.unwrap();
+        let surface: IDXGISurface = texture.cast().unwrap();
+        let surface: IDirect3DSurface = unsafe { CreateDirect3D11SurfaceFromDXGISurface(&surface) }
+            .unwrap()
+            .cast()
+            .unwrap();
+        let filename = format!(
+            "runlog-generated-{}-{}.mp4",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(filename);
+        let mut encoder = VideoEncoder::new(
+            VideoSettingsBuilder::new(output_width, output_height)
+                .input_size(640, 360)
+                .sub_type(codec)
+                .bitrate(1_000_000)
+                .frame_rate(30),
+            AudioSettingsBuilder::default().disabled(true),
+            ContainerSettingsBuilder::default(),
+            &path,
+        )
+        .expect("Create encoder for generated surfaces");
+        let mut buffer = Vec::new();
+        let mut pixels = vec![0u8; 640 * 360 * 4];
+        let mut submitted = 0;
+        'frames: for index in 0..frame_count {
+            for pixel in pixels.chunks_exact_mut(4) {
+                pixel.copy_from_slice(&[0, 0, (10 + index % 48 * 5) as u8, 255]);
+            }
+            unsafe {
+                context.UpdateSubresource(&texture, 0, None, pixels.as_ptr().cast(), 640 * 4, 0)
+            };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let mut frame = Frame::new(
+                    &device,
+                    surface.clone(),
+                    texture.clone(),
+                    TimeSpan {
+                        Duration: index * 333_333,
+                    },
+                    &context,
+                    &mut buffer,
+                    640,
+                    360,
+                    ColorFormat::Bgra8,
+                    None,
+                );
+                match encoder.send_frame(&mut frame) {
+                    Ok(()) => {
+                        submitted += 1;
+                        break;
+                    }
+                    Err(VideoEncoderError::FrameBackpressure) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(error) => {
+                        eprintln!("Generated frame {index} rejected: {error}");
+                        break 'frames;
+                    }
+                }
+            }
+        }
+        let mut resized_texture = None;
+        let resized_description = D3D11_TEXTURE2D_DESC {
+            Width: 320,
+            Height: 180,
+            ..descriptor
+        };
+        unsafe { device.CreateTexture2D(&resized_description, None, Some(&mut resized_texture)) }
+            .unwrap();
+        let resized_texture = resized_texture.unwrap();
+        let resized_dxgi: IDXGISurface = resized_texture.cast().unwrap();
+        let resized_surface: IDirect3DSurface =
+            unsafe { CreateDirect3D11SurfaceFromDXGISurface(&resized_dxgi) }
+                .unwrap()
+                .cast()
+                .unwrap();
+        let mut resized = Frame::new(
+            &device,
+            resized_surface,
+            resized_texture.clone(),
+            TimeSpan {
+                Duration: frame_count * 333_333,
+            },
+            &context,
+            &mut buffer,
+            320,
+            180,
+            ColorFormat::Bgra8,
+            None,
+        );
+        assert!(
+            encoder.send_frame(&mut resized).is_err(),
+            "A resized source must rotate the encoder before writing"
+        );
+        assert!(
+            resized.copy_to_encoder_snapshot(&texture).is_err(),
+            "Mismatched CopyResource must be rejected"
+        );
+        drop(resized);
+        let (other_device, other_context) = crate::d3d11::create_d3d_device().unwrap();
+        let mut other_texture = None;
+        unsafe { other_device.CreateTexture2D(&descriptor, None, Some(&mut other_texture)) }
+            .unwrap();
+        let other_texture = other_texture.unwrap();
+        let other_dxgi: IDXGISurface = other_texture.cast().unwrap();
+        let other_surface: IDirect3DSurface =
+            unsafe { CreateDirect3D11SurfaceFromDXGISurface(&other_dxgi) }
+                .unwrap()
+                .cast()
+                .unwrap();
+        let mut other_frame = Frame::new(
+            &other_device,
+            other_surface,
+            other_texture,
+            TimeSpan {
+                Duration: frame_count * 333_333,
+            },
+            &other_context,
+            &mut buffer,
+            640,
+            360,
+            ColorFormat::Bgra8,
+            None,
+        );
+        assert!(
+            encoder.send_frame(&mut other_frame).is_err(),
+            "A new D3D device requires a new encoder"
+        );
+        encoder.finish().expect("Finalize generated frames");
+        assert_eq!(
+            submitted, frame_count,
+            "All generated frames must progress before finalization"
+        );
+        let decoded = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&path)
+            .args([
+                "-vf",
+                "scale=1:1",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            decoded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        assert_eq!(decoded.stdout.len() / 3, frame_count as usize);
+        let geometry = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&geometry.stdout).trim(),
+            format!("{output_width},{output_height}")
+        );
+        for (index, pixel) in decoded.stdout.chunks_exact(3).enumerate() {
+            let expected: i16 = (10 + index % 48 * 5) as i16;
+            assert!(
+                (i16::from(pixel[0]) - expected).abs() < 25,
+                "Frame {index} was overwritten: red={}",
+                pixel[0]
+            );
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+}

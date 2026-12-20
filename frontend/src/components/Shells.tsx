@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { getShellStats } from '../lib/api'
+import { scheduledReleaseLabel, useShellCatalog } from '../lib/shellCatalog'
 import { useStore } from '../lib/store'
 import { formatTime, formatDuration } from '../lib/utils'
 import type { ShellStats } from '../lib/types'
@@ -22,59 +23,36 @@ const SHELL_IMAGES: Record<string, string> = {
   destroyer: destroyerImg,
   assassin: assassinImg,
   sentinel: sentinelImg,
-  // Preserve artwork for historical Closed Alpha records.
   rook: rookImg,
 }
 
-const ALL_SHELLS = ['triage', 'vandal', 'recon', 'thief', 'destroyer', 'assassin', 'sentinel', 'rook']
-
-const EMPTY_SHELL: ShellStats = {
-  runner_id: 0, runner_name: '', runs: 0, survived: 0, survival_rate: 0,
-  kills: 0, pve_kills: 0, pvp_kills: 0, deaths: 0, revives: 0, kd: 0,
-  loot: 0, avg_loot: 0, time: 0, avg_time: 0, favorite_weapon: null, score: 0,
-}
-
-function getShellImage(name: string): string | null {
-  return SHELL_IMAGES[name.toLowerCase()] ?? null
-}
-
 export default function Shells() {
-  const [shells, setShells] = useState<ShellStats[]>([])
+  const [shells, setShells] = useState<ShellStats[] | null>(null)
+  const [statsError, setStatsError] = useState(false)
+  const [statsAttempt, setStatsAttempt] = useState(0)
   const [selected, setSelected] = useState<string | null>(null)
+  const { profile, error: profileError, retry: retryProfile } = useShellCatalog()
 
-  const { captureStatus } = useStore()
-  const lastRunId = captureStatus?.last_result?.run_id
-  const doneCount = captureStatus?.processing_items?.filter(i => i.status === 'done').length ?? 0
+  const lastRunId = useStore(state => state.captureStatus?.last_result?.run_id)
+  const doneCount = useStore(state => state.captureStatus?.processing_items?.filter(i => i.status === 'done').length ?? 0)
 
   useEffect(() => {
+    let current = true
+    setStatsError(false)
     getShellStats().then((data) => {
-      setShells(data)
-      if (!selected && data.length > 0) {
-        const sorted = [...data].sort((a, b) => b.runs - a.runs)
-        setSelected(sorted[0].runner_name.toLowerCase())
-      } else if (!selected) {
-        setSelected('triage')
-      }
-    }).catch((e) => console.error('[Shells] fetch shell stats failed:', e))
-  }, [lastRunId, doneCount])
+      if (current) setShells(data)
+    }).catch(() => {
+      if (current) setStatsError(true)
+    })
+    return () => { current = false }
+  }, [lastRunId, doneCount, statsAttempt])
 
-  // Build shell map and sort: shells with data sorted by score (best first), then shells with no data
-  const shellMap = new Map(shells.map((s) => [s.runner_name.toLowerCase(), s]))
-  const withData = ALL_SHELLS
-    .filter((name) => shellMap.has(name))
-    .sort((a, b) => (shellMap.get(b)?.score ?? 0) - (shellMap.get(a)?.score ?? 0))
-  const withoutData = ALL_SHELLS.filter((name) => !shellMap.has(name))
-  // Also include any unknown shells from data
-  const unknown = shells
-    .map((s) => s.runner_name.toLowerCase())
-    .filter((name) => !ALL_SHELLS.includes(name))
-  const orderedNames = [...withData, ...unknown, ...withoutData]
-
-  const getShellData = (name: string): ShellStats => {
-    return shellMap.get(name) ?? { ...EMPTY_SHELL, runner_name: name }
-  }
-
-  const selectedShell = getShellData(selected ?? '')
+  // The backend returns recorded shells in score order, including historical names.
+  const shellMap = new Map((shells ?? []).map(shell => [shell.runner_name.toLowerCase(), shell]))
+  const profileNames = new Map((profile?.shells ?? []).map(name => [name.toLowerCase(), name]))
+  const orderedNames = [...new Set([...shellMap.keys(), ...profileNames.keys()])]
+  const activeName = selected && orderedNames.includes(selected) ? selected : orderedNames[0]
+  const selectedShell = shellMap.get(activeName)
 
   return (
     <div className="max-w-7xl mx-auto space-y-4">
@@ -87,54 +65,56 @@ export default function Shells() {
       </div>
 
       {/* Shell cards */}
-      <div className="grid grid-cols-4 lg:grid-cols-8 gap-3">
-        {orderedNames.map((name) => {
-          const shell = shellMap.get(name)
-          const img = getShellImage(name)
-          const isSelected = selected === name
-          const hasData = !!shell
+      {profileError && <button onClick={retryProfile} className="text-xs text-m-cyan">Could not load the shell catalog. Retry</button>}
+      {statsError && <button onClick={() => setStatsAttempt(value => value + 1)} className="text-xs text-m-cyan">Could not load shell statistics. Retry</button>}
+      {!profile && !profileError && <p role="status" className="text-xs text-m-text-muted">Loading shell catalog…</p>}
+      <div className="grid grid-cols-[repeat(auto-fill,minmax(7rem,1fr))] gap-3">
+        {orderedNames.map((key, index) => {
+          const shell = shellMap.get(key)
+          const name = profileNames.get(key) ?? shell?.runner_name ?? key
 
           return (
             <ShellCard
-              key={name}
+              key={key}
               name={name}
-              img={img}
-              runs={shell?.runs ?? 0}
-              survivalRate={shell?.survival_rate ?? 0}
-              hasData={hasData}
-              isSelected={isSelected}
-              rank={hasData ? withData.indexOf(name) + 1 : 0}
-              onClick={() => setSelected(name)}
+              img={SHELL_IMAGES[key] ?? null}
+              runs={shell?.runs ?? (shells ? 0 : null)}
+              survivalRate={shell?.known_outcomes ? shell.survival_rate : null}
+              release={scheduledReleaseLabel(profile?.shell_release_dates?.[name])}
+              isSelected={activeName === key}
+              rank={shell ? index + 1 : 0}
+              onClick={() => setSelected(key)}
             />
           )
         })}
       </div>
 
       {/* Selected shell stats */}
-      {selected && (
+      {shells && activeName && !selectedShell && <p className="text-xs text-m-text-muted">No runs recorded with {profileNames.get(activeName)}.</p>}
+      {selectedShell && (
         <>
           {/* Hero stats */}
           <div className="grid grid-cols-5 gap-[1px] bg-m-border">
             <StatBlock label="RUNS" value={String(selectedShell.runs)} accent />
             <StatBlock
               label="SURVIVAL RATE"
-              value={`${selectedShell.survival_rate}%`}
-              color={selectedShell.survival_rate >= 50 ? 'green' : selectedShell.runs > 0 ? 'red' : undefined}
+              value={selectedShell.known_outcomes ? `${selectedShell.survival_rate}%` : '—'}
+              color={selectedShell.known_outcomes ? (selectedShell.survival_rate >= 50 ? 'green' : 'red') : undefined}
             />
             <StatBlock
               label="K/D"
-              value={selectedShell.kd.toFixed(2)}
-              color={selectedShell.kd >= 1 ? 'green' : selectedShell.runs > 0 ? 'red' : undefined}
+              value={selectedShell.known_kd_samples ? selectedShell.kd.toFixed(2) : '—'}
+              color={selectedShell.known_kd_samples ? (selectedShell.kd >= 1 ? 'green' : 'red') : undefined}
             />
             <StatBlock
               label="AVG LOOT"
-              value={`$${selectedShell.avg_loot.toLocaleString()}`}
-              color={selectedShell.runs > 0 ? 'yellow' : undefined}
+              value={selectedShell.known_loot ? `$${selectedShell.avg_loot.toLocaleString()}` : '—'}
+              color={selectedShell.known_loot ? 'yellow' : undefined}
             />
             <StatBlock
               label="TOTAL TIME"
-              value={formatDuration(selectedShell.time)}
-              color={selectedShell.runs > 0 ? 'cyan' : undefined}
+              value={selectedShell.known_time ? formatDuration(selectedShell.time) : '—'}
+              color={selectedShell.known_time ? 'cyan' : undefined}
             />
           </div>
 
@@ -146,10 +126,10 @@ export default function Shells() {
                 <p className="label-tag text-m-green">COMBAT</p>
               </div>
               <div className="divide-y divide-m-border">
-                <ColStat label="PVE KILLS" value={String(selectedShell.pve_kills)} color={selectedShell.pve_kills > 0 ? 'green' : undefined} />
-                <ColStat label="RUNNER KILLS" value={String(selectedShell.pvp_kills)} color={selectedShell.pvp_kills > 0 ? 'cyan' : undefined} />
-                <ColStat label="DEATHS" value={String(selectedShell.deaths)} color={selectedShell.deaths > 0 ? 'red' : undefined} />
-                <ColStat label="REVIVES" value={String(selectedShell.revives)} color={selectedShell.revives > 0 ? 'green' : undefined} />
+                <ColStat label="PVE KILLS" value={selectedShell.known_pve_kills ? String(selectedShell.pve_kills) : '—'} color={selectedShell.pve_kills > 0 ? 'green' : undefined} />
+                <ColStat label="RUNNER KILLS" value={selectedShell.known_runner_kills ? String(selectedShell.pvp_kills) : '—'} color={selectedShell.pvp_kills > 0 ? 'cyan' : undefined} />
+                <ColStat label="DEATHS" value={selectedShell.known_deaths ? String(selectedShell.deaths) : '—'} color={selectedShell.deaths > 0 ? 'red' : undefined} />
+                <ColStat label="REVIVES" value={selectedShell.known_revives ? String(selectedShell.revives) : '—'} color={selectedShell.revives > 0 ? 'green' : undefined} />
               </div>
             </div>
 
@@ -159,9 +139,9 @@ export default function Shells() {
                 <p className="label-tag text-m-green">ECONOMY</p>
               </div>
               <div className="divide-y divide-m-border">
-                <ColStat label="TOTAL LOOT" value={`$${selectedShell.loot.toLocaleString()}`} color={selectedShell.loot > 0 ? 'yellow' : undefined} />
-                <ColStat label="AVG LOOT/RUN" value={`$${selectedShell.avg_loot.toLocaleString()}`} color={selectedShell.avg_loot > 0 ? 'yellow' : undefined} />
-                <ColStat label="EXFILTRATED" value={String(selectedShell.survived)} color={selectedShell.survived > 0 ? 'green' : undefined} />
+                <ColStat label="TOTAL LOOT" value={selectedShell.known_loot ? `$${selectedShell.loot.toLocaleString()}` : '—'} color={selectedShell.loot > 0 ? 'yellow' : undefined} />
+                <ColStat label="AVG LOOT/RUN" value={selectedShell.known_loot ? `$${selectedShell.avg_loot.toLocaleString()}` : '—'} color={selectedShell.avg_loot > 0 ? 'yellow' : undefined} />
+                <ColStat label="EXFILTRATED" value={selectedShell.known_outcomes ? String(selectedShell.survived) : '—'} color={selectedShell.survived > 0 ? 'green' : undefined} />
               </div>
             </div>
 
@@ -172,8 +152,8 @@ export default function Shells() {
               </div>
               <div className="divide-y divide-m-border">
                 <ColStat label="FAVORITE WEAPON" value={selectedShell.favorite_weapon ?? '—'} />
-                <ColStat label="AVG RUN TIME" value={formatTime(selectedShell.avg_time)} color={selectedShell.avg_time > 0 ? 'cyan' : undefined} />
-                <ColStat label="TOTAL TIME" value={formatDuration(selectedShell.time)} color={selectedShell.time > 0 ? 'cyan' : undefined} />
+                <ColStat label="AVG RUN TIME" value={selectedShell.known_time ? formatTime(selectedShell.avg_time) : '—'} color={selectedShell.avg_time > 0 ? 'cyan' : undefined} />
+                <ColStat label="TOTAL TIME" value={selectedShell.known_time ? formatDuration(selectedShell.time) : '—'} color={selectedShell.time > 0 ? 'cyan' : undefined} />
               </div>
             </div>
           </div>
@@ -190,30 +170,31 @@ export default function Shells() {
 
 /* ── Shell Card with cyberpunk treatment ── */
 
-function ShellCard({ name, img, runs, survivalRate, hasData, isSelected, rank, onClick }: {
-  name: string; img: string | null; runs: number; survivalRate: number
-  hasData: boolean; isSelected: boolean; rank: number; onClick: () => void
+function ShellCard({ name, img, runs, survivalRate, release, isSelected, rank, onClick }: {
+  name: string; img: string | null; runs: number | null; survivalRate: number | null
+  release?: string; isSelected: boolean; rank: number; onClick: () => void
 }) {
   const [hovered, setHovered] = useState(false)
   const active = isSelected || hovered
+  const hasData = runs !== null && runs > 0
 
   return (
     <button
+      type="button"
+      aria-pressed={isSelected}
       onClick={onClick}
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
-      className="relative aspect-[3/4] group focus:outline-none overflow-hidden"
+      className="relative aspect-[3/4] group focus-visible:outline focus-visible:outline-2 focus-visible:outline-m-green overflow-hidden"
     >
       {/* Shell image */}
-      <div className={`absolute inset-0 transition-all duration-300 ${
-        isSelected ? 'brightness-110' : hasData ? 'brightness-[0.6] group-hover:brightness-90' : 'brightness-[0.3] grayscale-[50%] group-hover:brightness-[0.4] group-hover:grayscale-0'
-      }`}>
+      <div aria-hidden="true" className="absolute inset-0">
         {img ? (
-          <img src={img} alt={name} className="w-full h-full object-cover" />
+          <img src={img} alt="" className={`w-full h-full object-cover transition-all duration-300 ${
+            isSelected ? 'brightness-110' : hasData ? 'brightness-[0.6] group-hover:brightness-90' : 'brightness-[0.3] grayscale-[50%] group-hover:brightness-[0.4] group-hover:grayscale-0'
+          }`} />
         ) : (
-          <div className="w-full h-full bg-m-card flex items-center justify-center">
-            <span className="text-m-text-muted text-2xl font-bold uppercase">{name[0]}</span>
-          </div>
+          <div className="h-full bg-gradient-to-br from-[#364637] via-m-card to-black" />
         )}
       </div>
 
@@ -240,7 +221,7 @@ function ShellCard({ name, img, runs, survivalRate, hasData, isSelected, rank, o
       )}
 
       {/* Rank badge */}
-      {rank > 0 && (
+      {rank > 0 && !release && (
         <span className={`absolute top-2.5 right-3 text-lg font-display font-black z-[3] transition-colors duration-300 ${
           isSelected ? 'text-[#c8ff00]/25' : 'text-m-text-muted/10'
         }`}>
@@ -255,16 +236,14 @@ function ShellCard({ name, img, runs, survivalRate, hasData, isSelected, rank, o
           <div className={`w-1 h-1 rounded-full transition-all duration-300 ${
             isSelected
               ? 'bg-[#c8ff00] shadow-[0_0_6px_rgba(200,255,0,0.8)]'
-              : hasData ? (survivalRate >= 50 ? 'bg-[#c8ff00]/30' : 'bg-red-500/30') : 'bg-m-text-muted/20'
+              : survivalRate !== null ? (survivalRate >= 50 ? 'bg-[#c8ff00]/30' : 'bg-red-500/30') : 'bg-m-text-muted/20'
           }`} />
-          <span className={`text-[7px] tracking-[0.2em] transition-colors duration-300 ${
-            isSelected ? 'text-[#c8ff00]/60' : 'text-[#c8ff00]/15'
-          }`}>
-            SHELL
-          </span>
+          {release && <span className="text-[10px] leading-tight font-mono text-m-text">{release}</span>}
         </div>
 
-        <div className="flex-1" />
+        <div className="flex-1 min-h-0 grid place-items-center overflow-hidden">
+          {!img && <span aria-hidden="true" className="font-display text-4xl leading-none font-black text-m-green/60">{name[0]?.toUpperCase()}</span>}
+        </div>
 
         {/* Divider */}
         <div className={`w-full h-px mb-2 transition-all duration-300 ${
@@ -285,16 +264,14 @@ function ShellCard({ name, img, runs, survivalRate, hasData, isSelected, rank, o
         {/* Stats */}
         <div className="flex gap-3 mt-1">
           <span className="text-[8px] font-mono text-m-text-muted">
-            {runs} RUNS
+            {runs === null ? '—' : runs} RUNS
           </span>
-          {hasData ? (
+          {survivalRate !== null && (
             <span className={`text-[8px] font-mono ${
               survivalRate >= 50 ? 'text-[#c8ff00]' : 'text-red-400'
             }`}>
               {survivalRate}%
             </span>
-          ) : (
-            <span className="text-[8px] font-mono text-m-text-muted/40">NO DATA</span>
           )}
         </div>
 
@@ -302,9 +279,9 @@ function ShellCard({ name, img, runs, survivalRate, hasData, isSelected, rank, o
         <div className="w-full h-[3px] bg-[#ffffff05] rounded-full overflow-hidden mt-1.5">
           <div
             className={`h-full rounded-full transition-all duration-500 ${
-              survivalRate >= 50 ? 'bg-[#c8ff00]/40' : 'bg-red-400/40'
+              survivalRate !== null && survivalRate < 50 ? 'bg-red-400/40' : 'bg-[#c8ff00]/40'
             }`}
-            style={{ width: `${hasData ? Math.max(3, survivalRate) : 0}%` }}
+            style={{ width: `${survivalRate ?? 0}%` }}
           />
         </div>
       </div>

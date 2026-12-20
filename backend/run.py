@@ -1,5 +1,9 @@
-import uvicorn
 import os
+from app.runtime_output import install_managed_output
+
+install_managed_output()
+
+import uvicorn
 
 # Prevent cp1252 crashes from EasyOCR progress bars on Windows
 os.environ.setdefault("PYTHONIOENCODING", "utf-8")

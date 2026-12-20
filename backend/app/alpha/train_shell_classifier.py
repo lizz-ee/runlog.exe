@@ -1,337 +1,236 @@
-"""
-Train a MobileNetV2 shell classifier for Marathon RunLog.
+"""Train shell identity from independent labels with run/patch holdouts.
 
-7-class image classifier: assassin, destroyer, recon, rook, thief, triage, vandal.
-Uses heavy data augmentation + weighted sampling to handle class imbalance
-(rook/destroyer have only 2 samples each).
-
-Usage:
-    python -m backend.app.alpha.train_shell_classifier
+Use --manifest labels.json --dry-run to inspect the split without loading PyTorch.
+The existing unverified image folders cannot establish held-out accuracy.
 """
 
+from __future__ import annotations
+
+import argparse
+from dataclasses import replace
 import json
 import os
-import sys
 from pathlib import Path
+import tempfile
 
-import numpy as np
-import torch
-import torch.nn as nn
-import torch.optim as optim
 from PIL import Image
-from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
-from torchvision import models, transforms
 
-# ---------------------------------------------------------------------------
-# Paths
-# ---------------------------------------------------------------------------
+from .evaluation import grouped_split, load_labels, score_predictions
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DATA_DIR = SCRIPT_DIR / "training_data" / "shells"
 MODEL_DIR = SCRIPT_DIR / "models"
 MODEL_PATH = MODEL_DIR / "shell_classifier.pth"
 CLASSES_PATH = MODEL_DIR / "shell_classes.json"
-
-# ---------------------------------------------------------------------------
-# Hyper-parameters
-# ---------------------------------------------------------------------------
-
 IMG_SIZE = 224
 BATCH_SIZE = 8
 NUM_EPOCHS = 80
-LEARNING_RATE = 1e-3       # For classifier head
-LR_BACKBONE = 1e-5         # For backbone (fine-tuning)
+LEARNING_RATE = 1e-3
+LR_BACKBONE = 1e-5
 WEIGHT_DECAY = 1e-4
-UNFREEZE_BACKBONE_EPOCH = 20  # Unfreeze backbone after this many epochs
+UNFREEZE_BACKBONE_EPOCH = 20
 
 
-# ---------------------------------------------------------------------------
-# Dataset
-# ---------------------------------------------------------------------------
+class ShellDataset:
+    """Map-style dataset containing only the explicitly assigned split."""
 
-class ShellDataset(Dataset):
-    """Simple image-folder dataset with per-sample transform."""
-
-    def __init__(self, root: Path, transform=None):
-        self.samples = []  # (path, class_idx)
-        self.classes = sorted([
-            d.name for d in root.iterdir() if d.is_dir()
-        ])
-        self.class_to_idx = {c: i for i, c in enumerate(self.classes)}
+    def __init__(self, records, class_names, transform=None):
+        self.classes = list(class_names)
+        self.class_to_idx = {name: index for index, name in enumerate(self.classes)}
+        self.samples = [(record.image, self.class_to_idx[record.labels["shell_name"]]) for record in records]
         self.transform = transform
-
-        for cls_name in self.classes:
-            cls_dir = root / cls_name
-            for img_file in sorted(cls_dir.iterdir()):
-                if img_file.suffix.lower() in (".jpg", ".jpeg", ".png"):
-                    self.samples.append((img_file, self.class_to_idx[cls_name]))
 
     def __len__(self):
         return len(self.samples)
 
-    def __getitem__(self, idx):
-        path, label = self.samples[idx]
-        img = Image.open(path).convert("RGB")
-        if self.transform:
-            img = self.transform(img)
-        return img, label
+    def __getitem__(self, index):
+        path, label = self.samples[index]
+        with Image.open(path) as image:
+            image = image.convert("RGB")
+            if self.transform:
+                image = self.transform(image)
+        return image, label
 
 
-# ---------------------------------------------------------------------------
-# Transforms
-# ---------------------------------------------------------------------------
+def build_transforms():
+    from torchvision import transforms
+    train_transform = transforms.Compose([
+        transforms.Resize((IMG_SIZE + 32, IMG_SIZE + 32)),
+        transforms.RandomCrop(IMG_SIZE),
+        transforms.RandomHorizontalFlip(p=0.5),
+        transforms.RandomRotation(15),
+        transforms.ColorJitter(brightness=0.3, contrast=0.3, saturation=0.3, hue=0.1),
+        transforms.RandomAffine(degrees=0, translate=(0.1, 0.1), scale=(0.85, 1.15)),
+        transforms.RandomGrayscale(p=0.05),
+        transforms.GaussianBlur(kernel_size=3, sigma=(0.1, 1.0)),
+        transforms.ToTensor(),
+        transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+        transforms.RandomErasing(p=0.2, scale=(0.02, 0.15)),
+    ])
 
-# Heavy augmentation for training — critical for 2-sample classes
-train_transform = transforms.Compose([
-    transforms.Resize((IMG_SIZE + 32, IMG_SIZE + 32)),
-    transforms.RandomCrop(IMG_SIZE),
-    transforms.RandomHorizontalFlip(p=0.5),
-    transforms.RandomRotation(15),
-    transforms.ColorJitter(brightness=0.3, contrast=0.3, saturation=0.3, hue=0.1),
-    transforms.RandomAffine(degrees=0, translate=(0.1, 0.1), scale=(0.85, 1.15)),
-    transforms.RandomGrayscale(p=0.05),
-    transforms.GaussianBlur(kernel_size=3, sigma=(0.1, 1.0)),
-    transforms.ToTensor(),
-    transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
-    transforms.RandomErasing(p=0.2, scale=(0.02, 0.15)),
-])
-
-eval_transform = transforms.Compose([
-    transforms.Resize((IMG_SIZE, IMG_SIZE)),
-    transforms.ToTensor(),
-    transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
-])
+    eval_transform = transforms.Compose([
+        transforms.Resize((IMG_SIZE, IMG_SIZE)),
+        transforms.ToTensor(),
+        transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+    ])
+    return train_transform, eval_transform
 
 
-# ---------------------------------------------------------------------------
-# Model
-# ---------------------------------------------------------------------------
+def build_model(num_classes):
+    from torchvision import models
+    from torch import nn
 
-def build_model(num_classes: int) -> nn.Module:
-    """MobileNetV2 with custom classifier head."""
     model = models.mobilenet_v2(weights=models.MobileNet_V2_Weights.IMAGENET1K_V1)
-
-    # Freeze backbone initially
-    for param in model.features.parameters():
-        param.requires_grad = False
-
-    # Replace classifier
+    for parameter in model.features.parameters():
+        parameter.requires_grad = False
     in_features = model.classifier[1].in_features
-    model.classifier = nn.Sequential(
-        nn.Dropout(p=0.3),
-        nn.Linear(in_features, 256),
-        nn.ReLU(),
-        nn.Dropout(p=0.2),
-        nn.Linear(256, num_classes),
-    )
-
+    model.classifier = nn.Sequential(nn.Dropout(p=0.3), nn.Linear(in_features, 256),
+                                     nn.ReLU(), nn.Dropout(p=0.2), nn.Linear(256, num_classes))
     return model
 
 
-def unfreeze_backbone(model: nn.Module, lr_backbone: float, optimizer: optim.Optimizer):
-    """Unfreeze the backbone and add its params to the optimizer."""
-    for param in model.features.parameters():
-        param.requires_grad = True
+def evaluate_classifier(model, loader, records, class_names, device, threshold=0.8):
+    import torch
 
-    # Add backbone params to optimizer with lower LR
-    optimizer.add_param_group({
-        "params": model.features.parameters(),
-        "lr": lr_backbone,
-    })
-    print(f"  Backbone unfrozen (lr={lr_backbone})")
+    model.eval()
+    predictions = []
+    top_one_correct = 0
+    offset = 0
+    with torch.inference_mode():
+        for images, labels in loader:
+            probabilities = torch.softmax(model(images.to(device)), dim=1)
+            confidence, predicted = probabilities.max(1)
+            for index in range(len(labels)):
+                top_one_correct += int(predicted[index].item() == labels[index].item())
+                name = class_names[predicted[index].item()] if confidence[index].item() >= threshold else None
+                predictions.append((records[offset], {"shell_name": name}))
+                offset += 1
+    metrics = score_predictions(predictions)
+    metrics["top_one_accuracy"] = top_one_correct / len(records) if records else None
+    metrics["acceptance_threshold"] = threshold
+    metrics["by_class"] = {name: score_predictions([(record, result) for record, result in predictions
+                                                   if record.labels["shell_name"] == name])
+                           for name in class_names}
+    return metrics
 
 
-# ---------------------------------------------------------------------------
-# Training loop
-# ---------------------------------------------------------------------------
+def training_plan(manifest_path, *, holdout_patch=None, seed=0):
+    records = load_labels(manifest_path)
+    if not records or any(not isinstance(record.labels.get("shell_name"), str)
+                          or not record.labels["shell_name"].strip() for record in records):
+        raise ValueError("Training needs independent shell_name labels for every image")
+    records = [replace(record, labels={"shell_name": record.labels["shell_name"].strip().casefold()})
+               for record in records]
+    splits = grouped_split(records, holdout_patch=holdout_patch, seed=seed)
+    if not splits["train"]:
+        raise ValueError("The split has no training examples")
+    classes = sorted({record.labels["shell_name"] for record in splits["train"]})
+    summary = {name: {"images": len(images), "runs": sorted({item.run_id for item in images}),
+                      "patches": sorted({item.patch_id for item in images}),
+                      "image_hashes": [item.sha256 for item in images]}
+               for name, images in splits.items()}
+    return splits, classes, summary
 
-def train():
-    print("=" * 60)
-    print("Shell Classifier Training — MobileNetV2")
-    print("=" * 60)
 
-    # --- Dataset ---
-    dataset = ShellDataset(DATA_DIR, transform=train_transform)
-    eval_dataset = ShellDataset(DATA_DIR, transform=eval_transform)
+def _save_checkpoint(torch, checkpoint, class_names):
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    weight_fd, weight_path = tempfile.mkstemp(dir=MODEL_DIR, suffix=".pth.tmp")
+    classes_fd, classes_path = tempfile.mkstemp(dir=MODEL_DIR, suffix=".json.tmp")
+    os.close(weight_fd)
+    try:
+        with os.fdopen(classes_fd, "w", encoding="utf-8") as stream:
+            json.dump({str(index): name for index, name in enumerate(class_names)}, stream, indent=2)
+        torch.save(checkpoint, weight_path)
+        os.replace(weight_path, MODEL_PATH)
+        os.replace(classes_path, CLASSES_PATH)
+    finally:
+        Path(weight_path).unlink(missing_ok=True)
+        Path(classes_path).unlink(missing_ok=True)
 
-    class_names = dataset.classes
-    num_classes = len(class_names)
 
-    print(f"\nClasses ({num_classes}): {class_names}")
-    print(f"Total samples: {len(dataset)}")
+def train(manifest_path=None, *, holdout_patch=None, seed=0, dry_run=False):
+    if manifest_path is None:
+        return {"status": "needs_labels", "message":
+                "Supply --manifest with independently reviewed shell labels, run IDs, and patch IDs. "
+                "Existing database-derived folders are unverified drafts."}
+    splits, class_names, summary = training_plan(manifest_path, holdout_patch=holdout_patch, seed=seed)
+    report = {"status": "ready", "classes": class_names, "splits": summary,
+              "heldout_patch": holdout_patch, "seed": seed}
+    if dry_run:
+        return report
 
-    # Per-class counts
-    class_counts = [0] * num_classes
-    for _, label in dataset.samples:
-        class_counts[label] += 1
-    for i, name in enumerate(class_names):
-        print(f"  {name}: {class_counts[i]}")
+    # Training dependencies load only after independent labels and splits pass validation.
+    import torch
+    from torch import nn, optim
+    from torch.utils.data import DataLoader, WeightedRandomSampler
 
-    # --- Weighted sampler (oversample minority classes) ---
-    sample_weights = []
-    for _, label in dataset.samples:
-        sample_weights.append(1.0 / class_counts[label])
-    sample_weights = torch.tensor(sample_weights, dtype=torch.float64)
-
-    # Oversample so each epoch sees ~max_count * num_classes samples
-    num_samples_per_epoch = max(class_counts) * num_classes
-    sampler = WeightedRandomSampler(sample_weights, num_samples=num_samples_per_epoch, replacement=True)
-
+    torch.manual_seed(seed)
+    train_transform, eval_transform = build_transforms()
+    dataset = ShellDataset(splits["train"], class_names, transform=train_transform)
+    validation = ShellDataset(splits["validation"], class_names, transform=eval_transform)
+    test = ShellDataset(splits["test"], class_names, transform=eval_transform)
+    counts = [sum(label == index for _, label in dataset.samples) for index in range(len(class_names))]
+    weights = torch.tensor([1.0 / counts[label] for _, label in dataset.samples], dtype=torch.float64)
+    sampler = WeightedRandomSampler(weights, num_samples=max(counts) * len(class_names), replacement=True)
     loader = DataLoader(dataset, batch_size=BATCH_SIZE, sampler=sampler, num_workers=0)
-    eval_loader = DataLoader(eval_dataset, batch_size=BATCH_SIZE, shuffle=False, num_workers=0)
-
-    # --- Model ---
-    model = build_model(num_classes)
+    validation_loader = DataLoader(validation, batch_size=BATCH_SIZE, shuffle=False, num_workers=0)
+    test_loader = DataLoader(test, batch_size=BATCH_SIZE, shuffle=False, num_workers=0)
+    model = build_model(len(class_names))
     device = torch.device("cpu")
     model.to(device)
-
-    # --- Loss with class weights (inverse frequency) ---
-    class_weights = torch.tensor(
-        [len(dataset) / (num_classes * c) for c in class_counts],
-        dtype=torch.float32,
-    ).to(device)
-    criterion = nn.CrossEntropyLoss(weight=class_weights)
-
-    # --- Optimizer (only classifier params initially) ---
-    optimizer = optim.Adam(
-        model.classifier.parameters(),
-        lr=LEARNING_RATE,
-        weight_decay=WEIGHT_DECAY,
-    )
-
-    # --- LR scheduler ---
+    # The sampler already balances class frequency. Applying inverse-frequency loss again
+    # would give the rare classes a second, unintended multiplier.
+    criterion = nn.CrossEntropyLoss()
+    optimizer = optim.Adam(model.classifier.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
     scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=NUM_EPOCHS, eta_min=1e-6)
-
-    # --- Train ---
-    print(f"\nTraining for {NUM_EPOCHS} epochs on {device}...")
-    print(f"Samples per epoch: {num_samples_per_epoch}")
-    print(f"Backbone unfreezes at epoch {UNFREEZE_BACKBONE_EPOCH}")
-    print()
-
-    best_acc = 0.0
-    backbone_unfrozen = False
-
+    best_state = None
+    best_accuracy = -1.0
+    validation_metrics = None
     for epoch in range(1, NUM_EPOCHS + 1):
-        # Unfreeze backbone
-        if epoch == UNFREEZE_BACKBONE_EPOCH and not backbone_unfrozen:
-            unfreeze_backbone(model, LR_BACKBONE, optimizer)
-            backbone_unfrozen = True
-
+        if epoch == UNFREEZE_BACKBONE_EPOCH:
+            for parameter in model.features.parameters():
+                parameter.requires_grad = True
+            optimizer.add_param_group({"params": model.features.parameters(), "lr": LR_BACKBONE})
         model.train()
-        running_loss = 0.0
-        correct = 0
-        total = 0
-
+        correct, total = 0, 0
         for images, labels in loader:
             images, labels = images.to(device), labels.to(device)
-
             optimizer.zero_grad()
             outputs = model(images)
-            loss = criterion(outputs, labels)
-            loss.backward()
+            criterion(outputs, labels).backward()
             optimizer.step()
-
-            running_loss += loss.item() * images.size(0)
-            _, predicted = outputs.max(1)
-            total += labels.size(0)
-            correct += predicted.eq(labels).sum().item()
-
+            correct += outputs.argmax(1).eq(labels).sum().item()
+            total += len(labels)
         scheduler.step()
+        if splits["validation"]:
+            metrics = evaluate_classifier(model, validation_loader, splits["validation"], class_names, device)
+            if metrics["top_one_accuracy"] > best_accuracy:
+                best_accuracy = metrics["top_one_accuracy"]
+                validation_metrics = metrics
+                best_state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
+        if epoch <= 5 or epoch % 10 == 0:
+            print(f"Epoch {epoch}/{NUM_EPOCHS} training_accuracy={correct / total:.3f}")
+    if best_state is not None:
+        model.load_state_dict(best_state)
+    # The test split is measured once, after choosing the checkpoint using validation only.
+    test_metrics = evaluate_classifier(model, test_loader, splits["test"], class_names, device)
+    report.update(status="trained", validation=validation_metrics, test=test_metrics)
+    checkpoint = {"model_state_dict": model.state_dict(), "num_classes": len(class_names),
+                  "class_names": class_names, "training_provenance": report}
+    _save_checkpoint(torch, checkpoint, class_names)
+    return report
 
-        epoch_loss = running_loss / total
-        epoch_acc = 100.0 * correct / total
 
-        if epoch % 10 == 0 or epoch <= 5 or epoch == NUM_EPOCHS:
-            print(f"  Epoch {epoch:3d}/{NUM_EPOCHS}  loss={epoch_loss:.4f}  train_acc={epoch_acc:.1f}%")
-
-        # Track best
-        if epoch_acc > best_acc:
-            best_acc = epoch_acc
-
-    # --- Final evaluation (no augmentation) ---
-    print(f"\n{'=' * 60}")
-    print("Final Evaluation (no augmentation)")
-    print("=" * 60)
-
-    model.eval()
-    per_class_correct = [0] * num_classes
-    per_class_total = [0] * num_classes
-    all_correct = 0
-    all_total = 0
-
-    with torch.no_grad():
-        for images, labels in eval_loader:
-            images, labels = images.to(device), labels.to(device)
-            outputs = model(images)
-            _, predicted = outputs.max(1)
-
-            for i in range(labels.size(0)):
-                label = labels[i].item()
-                pred = predicted[i].item()
-                per_class_total[label] += 1
-                if pred == label:
-                    per_class_correct[label] += 1
-                    all_correct += 1
-                all_total += 1
-
-    overall_acc = 100.0 * all_correct / all_total if all_total > 0 else 0
-    print(f"\nOverall accuracy: {all_correct}/{all_total} = {overall_acc:.1f}%\n")
-
-    print("Per-class accuracy:")
-    for i, name in enumerate(class_names):
-        if per_class_total[i] > 0:
-            acc = 100.0 * per_class_correct[i] / per_class_total[i]
-            print(f"  {name:12s}: {per_class_correct[i]:2d}/{per_class_total[i]:2d} = {acc:.1f}%")
-        else:
-            print(f"  {name:12s}: no samples")
-
-    # --- Confidence analysis ---
-    print("\nConfidence analysis (per sample):")
-    model.eval()
-    misclassified = []
-    with torch.no_grad():
-        for path, label in eval_dataset.samples:
-            img = Image.open(path).convert("RGB")
-            tensor = eval_transform(img).unsqueeze(0).to(device)
-            output = model(tensor)
-            probs = torch.softmax(output, dim=1)
-            conf, pred = probs.max(1)
-            conf = conf.item()
-            pred = pred.item()
-            if pred != label:
-                misclassified.append((
-                    path.name,
-                    class_names[label],
-                    class_names[pred],
-                    conf,
-                ))
-
-    if misclassified:
-        print(f"\n  Misclassified ({len(misclassified)}):")
-        for fname, true_cls, pred_cls, conf in misclassified:
-            print(f"    {fname}: true={true_cls} pred={pred_cls} conf={conf:.3f}")
-    else:
-        print("  All samples correctly classified!")
-
-    # --- Save ---
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
-
-    # Save model state dict
-    torch.save({
-        "model_state_dict": model.state_dict(),
-        "num_classes": num_classes,
-        "class_names": class_names,
-    }, MODEL_PATH)
-    print(f"\nModel saved: {MODEL_PATH}")
-
-    # Save class mapping
-    class_mapping = {str(i): name for i, name in enumerate(class_names)}
-    with open(CLASSES_PATH, "w") as f:
-        json.dump(class_mapping, f, indent=2)
-    print(f"Classes saved: {CLASSES_PATH}")
-
-    print(f"\nDone! Overall accuracy: {overall_acc:.1f}%")
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--manifest", type=Path, help="Independent per-image label manifest")
+    parser.add_argument("--holdout-patch", help="Game patch reserved entirely for the final test")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--dry-run", action="store_true", help="Inspect labels and splits without importing PyTorch")
+    args = parser.parse_args()
+    print(json.dumps(train(args.manifest, holdout_patch=args.holdout_patch, seed=args.seed,
+                           dry_run=args.dry_run), indent=2, allow_nan=False))
 
 
 if __name__ == "__main__":
-    train()
+    main()

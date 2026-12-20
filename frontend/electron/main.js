@@ -2,12 +2,17 @@ const { app, BrowserWindow, Tray, Menu, Notification, nativeImage, ipcMain, dial
 const path = require('path')
 const fs = require('fs')
 const http = require('http')
-const { BackendManager, API_PORT } = require('./backend-manager')
+const { BackendManager, API_PORT, sanitizeLogLine } = require('./backend-manager')
+const { isRendererUrl, isTrustedMainFrame, externalUrl, ownedMediaPath } = require('./bridge-security')
+const { applyHiddenProcessBudget, applyAppRenderingSettings, applyHiddenWindowBudget, startDesktopStatusPolling } = require('./hidden-test-budget')
 
 // Auto-updater — uncomment when code signing + GitHub releases are configured
 // const { initAutoUpdater } = require('./auto-updater')
 
 const isDev = !app.isPackaged
+const isHiddenTest = process.env.RUNLOG_TEST_HIDDEN === '1'
+applyHiddenProcessBudget(process.env, isHiddenTest)
+const rendererEntry = path.resolve(__dirname, '../dist/index.html')
 
 function loadDesktopSettings() {
   try {
@@ -21,9 +26,8 @@ function loadDesktopSettings() {
 // Hardware acceleration remains the default: Chromium's software compositor
 // costs substantially more CPU and memory on a 4K desktop. Keep an opt-out in
 // SYS.CONFIG for driver-specific troubleshooting (restart required).
-if (!isDev && loadDesktopSettings().hardware_acceleration === false) {
-  app.disableHardwareAcceleration()
-}
+const initialDesktopSettings = loadDesktopSettings()
+applyAppRenderingSettings(app, initialDesktopSettings, isHiddenTest)
 
 // ── Window state persistence ─────────────────────────────────────────
 const stateFile = path.join(app.getPath('userData'), 'window-state.json')
@@ -46,6 +50,7 @@ let overlayWindow = null
 let latestOverlayState = { state: '', detail: '' }
 let tray = null
 let backendManager = null
+let fatalRendererErrorShown = false
 
 // ── Helpers ────────────────────────────────────────────────────────
 
@@ -59,13 +64,29 @@ const OVERLAY_SIZES = {
 }
 
 function loadOverlaySettings() {
+  let saved = {}
   try {
-    return JSON.parse(fs.readFileSync(overlaySettingsFile, 'utf-8'))
-  } catch { return { enabled: true, corner: 'top-left', autoHideMain: false } }
+    saved = JSON.parse(fs.readFileSync(overlaySettingsFile, 'utf-8')) || {}
+  } catch {}
+  const hasCustomPosition = Number.isFinite(saved.customX) && Number.isFinite(saved.customY)
+  return {
+    enabled: typeof saved.enabled === 'boolean' ? saved.enabled : true,
+    corner: ['top-left', 'top-center', 'top-right', 'bottom-left', 'bottom-center', 'bottom-right'].includes(saved.corner)
+      || (saved.corner === 'custom' && hasCustomPosition) ? saved.corner : 'top-left',
+    customX: hasCustomPosition ? Math.max(0, Math.min(100, saved.customX)) : undefined,
+    customY: hasCustomPosition ? Math.max(0, Math.min(100, saved.customY)) : undefined,
+    opacity: Number.isFinite(saved.opacity) ? Math.max(0, Math.min(100, saved.opacity)) : 88,
+    size: Object.prototype.hasOwnProperty.call(OVERLAY_SIZES, saved.size) ? saved.size : 'medium',
+    closeWhenDone: saved.closeWhenDone === true,
+    autoHideMain: saved.autoHideMain === true,
+  }
 }
 
 function saveOverlaySettings(settings) {
-  try { fs.writeFileSync(overlaySettingsFile, JSON.stringify(settings)) } catch {}
+  try {
+    fs.writeFileSync(overlaySettingsFile + '.tmp', JSON.stringify(settings))
+    fs.renameSync(overlaySettingsFile + '.tmp', overlaySettingsFile)
+  } catch (error) { console.error('[overlay] Could not save settings:', error.message) }
 }
 
 function autoHideMainForGameplay() {
@@ -93,6 +114,13 @@ function getOverlayPosition(corner) {
   const wa = display.workArea
   const h = getOverlayDims().height + 28
   const w = OVERLAY_WIN_WIDTH
+  if (corner === 'custom') {
+    const settings = loadOverlaySettings()
+    return {
+      x: wa.x + Math.round(settings.customX / 100 * Math.max(0, wa.width - w)),
+      y: wa.y + Math.round(settings.customY / 100 * Math.max(0, wa.height - h)),
+    }
+  }
   switch (corner) {
     case 'top-right': return { x: wa.x + wa.width - w, y: wa.y }
     case 'top-center': return { x: wa.x + Math.round((wa.width - w) / 2), y: wa.y }
@@ -108,24 +136,17 @@ function setOverlayAlign(corner) {
   overlayWindow.webContents.send('overlay-align', corner)
 }
 
-function createOverlay() {
-  const settings = loadOverlaySettings()
+function createOverlay(existingSettings) {
+  if (isHiddenTest || overlayWindow) return
+  const settings = existingSettings ?? loadOverlaySettings()
   if (!settings.enabled) return
-  if (overlayWindow) return
   const dims = getOverlayDims()
   const overlayHeight = dims.height + 28
   const corner = settings.corner || 'top-left'
-  let pos
-  if (settings.customX != null && settings.customY != null && settings.corner === 'custom') {
-    const { screen } = require('electron')
-    const wa = screen.getPrimaryDisplay().workArea
-    pos = {
-      x: wa.x + Math.round(settings.customX / 100 * (wa.width - OVERLAY_WIN_WIDTH)),
-      y: wa.y + Math.round(settings.customY / 100 * (wa.height - overlayHeight)),
-    }
-  } else {
-    pos = getOverlayPosition(corner)
-  }
+  const pos = getOverlayPosition(corner)
+  const alignment = corner === 'custom'
+    ? `${settings.customY < 50 ? 'top' : 'bottom'}-${settings.customX > 66 ? 'right' : settings.customX > 33 ? 'center' : 'left'}`
+    : corner
   overlayWindow = new BrowserWindow({
     width: OVERLAY_WIN_WIDTH,
     height: overlayHeight,
@@ -145,11 +166,13 @@ function createOverlay() {
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
+      sandbox: true,
       backgroundThrottling: true,
       spellcheck: false,
       preload: path.join(__dirname, 'overlay-preload.js'),
     },
   })
+  restrictNavigation(overlayWindow, () => false)
   // The NVIDIA fast recorder captures the game display directly. Keep RunLog's
   // own HUD out of the resulting video while it remains visible to the player.
   overlayWindow.setContentProtection(true)
@@ -239,12 +262,12 @@ function updateOverlayState(s, d) {
   var sym = document.getElementById('sym');
   var main = document.getElementById('main');
   var aux = document.getElementById('aux');
-  if (s === 'recording') {
+  if (s === 'recording' || s === 'tracking') {
     bar.className = 'rec';
     sym.innerHTML = '&#x25A0;';
     var parts = (d||'').split('|');
-    main.textContent = 'REC ' + parts[0];
-    aux.textContent = parts[1] ? parts[1] + ' — WGC' : 'WGC';
+    main.textContent = (s === 'tracking' ? 'STATS ' : 'REC ') + parts[0];
+    aux.textContent = parts[1] ? parts[1] : s === 'tracking' ? 'LOCAL OCR' : 'WGC';
   } else {
     bar.className = '';
     sym.innerHTML = '&#x25C8;';
@@ -280,9 +303,12 @@ if (window.overlayBridge) {
 }
 </script></body></html>`
 
-  overlayWindow.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(overlayHTML))
+  void overlayWindow.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(overlayHTML))
+    .catch(error => console.error('[overlay] Could not load the status overlay:', error.message))
   overlayWindow.webContents.on('did-finish-load', () => {
-    setOverlayAlign(corner)
+    setOverlayAlign(alignment)
+    overlayWindow?.setOpacity((settings.opacity ?? 88) / 100)
+    overlayWindow?.webContents.send('overlay-resize', dims.fontSize, dims.height)
     if (latestOverlayState.state) {
       overlayWindow?.webContents.send(
         'overlay-state',
@@ -321,7 +347,9 @@ function showNotification(title, body) {
 
 function getCaptureStatus() {
   return new Promise((resolve) => {
-    const req = http.get(`http://127.0.0.1:${API_PORT}/api/capture/status`, (res) => {
+    const req = http.get(`http://127.0.0.1:${API_PORT}/api/capture/desktop-status`, {
+      headers: backendManager?.getAuthHeaders() || {},
+    }, (res) => {
       let data = ''
       res.on('data', (chunk) => { data += chunk })
       res.on('end', () => {
@@ -347,9 +375,9 @@ let previousProcessingItems = new Map()
 
 async function reconcileOverlayFromBackend() {
   const status = await getCaptureStatus()
+  refreshPowerBlocker(status)
   if (!status) return
 
-  const settings = loadOverlaySettings()
   const isRecording = Boolean(status.recording)
   const recordingStarted = isRecording && !lastAuthoritativeRecording
   const recordingStopped = !isRecording && lastAuthoritativeRecording
@@ -360,22 +388,25 @@ async function reconcileOverlayFromBackend() {
   if (!status.window_found && !previewActive) {
     overlaySuppressedAfterRecording = false
     if (overlayWindow && !overlayWindow.isDestroyed()) overlayWindow.close()
-  } else if (settings.enabled) {
+  } else if (recordingStarted || recordingStopped || !overlayWindow) {
+    const settings = loadOverlaySettings()
     if (recordingStarted) overlaySuppressedAfterRecording = false
     if (recordingStopped && settings.closeWhenDone) {
       overlaySuppressedAfterRecording = true
       if (overlayWindow && !overlayWindow.isDestroyed()) overlayWindow.close()
-    } else if (!overlaySuppressedAfterRecording || isRecording || previewActive) {
-      createOverlay()
+    } else if (settings.enabled && (!overlaySuppressedAfterRecording || isRecording || previewActive)) {
+      createOverlay(settings)
     }
   }
 
   let state = 'active'
   let detail = 'WATCHING'
   if (isRecording) {
-    state = 'recording'
+    state = status.tracking_mode === 'stats' || status.recording_backend === 'stats' ? 'tracking' : 'recording'
     detail = formatOverlayDuration(status.recording_seconds)
-    if (status.recording_health === 'degraded' || status.recording_health === 'stalled') {
+    if (status.recording_health === 'recovering') {
+      detail += '|RECOVERING'
+    } else if (status.recording_health === 'degraded' || status.recording_health === 'stalled') {
       detail += `|ENC ${Number(status.recording_submitted_fps_recent || 0).toFixed(1)} FPS`
     } else if (status.last_detection === 'endgame') detail += '|RUN.COMPLETE'
     else if (status.last_detection === 'exfiltrated') detail += '|EXFILTRATED'
@@ -395,8 +426,9 @@ async function reconcileOverlayFromBackend() {
     updateOverlay(state, detail)
   }
 
-  if (recordingStarted) autoHideMainForGameplay()
   lastAuthoritativeRecording = isRecording
+  if (recordingStarted || recordingStopped) sendToRenderer('match-recording', isRecording)
+  if (recordingStarted) autoHideMainForGameplay()
 
   // Processing notifications are also backend-derived, so they continue when
   // the dashboard renderer is sleeping behind the game.
@@ -445,8 +477,7 @@ function setPowerBlocker(active) {
   }
 }
 
-async function refreshPowerBlocker() {
-  const status = await getCaptureStatus()
+function refreshPowerBlocker(status) {
   if (!status) { setPowerBlocker(false); return }
   const items = status.processing_items || []
   const hasWork = !!status.recording
@@ -481,7 +512,7 @@ async function confirmQuitIfProcessing() {
       defaultId: 0,
       cancelId: 0,
       title: 'Processing Active',
-      message: `${activeCount} video${activeCount > 1 ? 's are' : ' is'} still being processed by Sonnet.`,
+      message: `${activeCount} background job${activeCount > 1 ? 's are' : ' is'} still in progress.`,
       detail: 'Closing now will cancel the analysis. The recording will be auto-resumed next time you open RunLog.',
     })
     return response === 1 // "Close Anyway"
@@ -507,11 +538,13 @@ function escapeHtml(value) {
 function showFatalRendererError(code, message, detail = '') {
   console.error(`[renderer] ${code}: ${message}${detail ? ` (${detail})` : ''}`)
   if (!mainWindow || mainWindow.isDestroyed()) return
+  if (fatalRendererErrorShown || app.isQuitting) return
+  fatalRendererErrorShown = true
 
   const safeCode = escapeHtml(code)
   const safeMessage = escapeHtml(message)
   const safeDetail = escapeHtml(detail)
-  mainWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(`
+  void mainWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(`
     <!DOCTYPE html>
     <html><head><meta charset="utf-8"><style>
       body { margin: 0; background: #050508; color: #ff5555; font-family: Consolas, monospace;
@@ -527,7 +560,7 @@ function showFatalRendererError(code, message, detail = '') {
       ${safeDetail ? `<p>${safeDetail}</p>` : ''}
       <p>Rebuild with <strong>npm run dist</strong>. The package verifier now rejects releases without the renderer bundle.</p>
     </main></body></html>
-  `)}`)
+  `)}`).catch(error => console.error('[renderer] Could not display startup error:', error.message))
 }
 
 async function loadRenderer() {
@@ -562,6 +595,7 @@ async function loadRenderer() {
     console.log(`[renderer] Ready: ${probe.rootChildren} root child, "${probe.bodyText.replace(/\s+/g, ' ')}"`)
     return true
   } catch (error) {
+    if (app.isQuitting || !mainWindow || mainWindow.isDestroyed()) return false
     showFatalRendererError('RENDERER.LOAD.FAILED', error.message, indexPath)
     return false
   }
@@ -572,6 +606,9 @@ async function loadRenderer() {
 function createWindow() {
   const saved = loadWindowState()
   mainWindow = new BrowserWindow({
+    show: !isHiddenTest,
+    focusable: !isHiddenTest,
+    skipTaskbar: isHiddenTest,
     width: saved?.width || 1400,
     height: saved?.height || 900,
     x: saved?.x,
@@ -584,9 +621,12 @@ function createWindow() {
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
+      sandbox: true,
       webSecurity: true,
       preload: path.join(__dirname, 'preload.js'),
       spellcheck: false,
+      offscreen: isHiddenTest,
+      backgroundThrottling: !isHiddenTest,
       // backgroundThrottling stays ON (default): detection runs in the Python
       // backend, not this renderer, and SSE/IPC events (which drive the HUD
       // overlay) are never throttled — only timers and painting are. Letting
@@ -594,7 +634,14 @@ function createWindow() {
       // from burning CPU/GPU while Marathon is in the foreground.
     },
   })
-  if (saved?.isMaximized) mainWindow.maximize()
+  applyHiddenWindowBudget(mainWindow, isHiddenTest)
+  restrictNavigation(mainWindow, url => isRendererUrl(url, rendererEntry, isDev))
+  mainWindow.webContents.on('did-finish-load', () => {
+    if (mainWindow && isRendererUrl(mainWindow.webContents.getURL(), rendererEntry, isDev)) {
+      sendToRenderer('match-recording', lastAuthoritativeRecording)
+    }
+  })
+  if (saved?.isMaximized && !isHiddenTest) mainWindow.maximize()
 
   // Overlay is created lazily — only when Marathon is first detected
   // (see recording manager status callback below)
@@ -606,7 +653,8 @@ function createWindow() {
   mainWindow.on('unmaximize', saveWindowState)
 
   if (isDev) {
-    mainWindow.loadURL('http://localhost:5173')
+    void mainWindow.loadURL('http://localhost:5173')
+      .catch(error => showFatalRendererError('RENDERER.LOAD.FAILED', error.message))
   }
 
   mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
@@ -621,8 +669,10 @@ function createWindow() {
   mainWindow.webContents.on('render-process-gone', (_event, details) => {
     showFatalRendererError('RENDERER.PROCESS.GONE', details.reason, `exitCode=${details.exitCode}`)
   })
-  mainWindow.webContents.on('console-message', (_event, level, message, line, sourceId) => {
-    if (level >= 2) console.error(`[renderer console] ${message} (${sourceId}:${line})`)
+  mainWindow.webContents.on('console-message', (details) => {
+    if (details.level === 'warning' || details.level === 'error') {
+      console.error(sanitizeLogLine(`[renderer console] ${details.message} (${details.sourceId}:${details.lineNumber})`))
+    }
   })
   mainWindow.on('unresponsive', () => {
     console.error('[renderer] Main window became unresponsive')
@@ -665,10 +715,25 @@ function createTray() {
 // ── Single instance lock ─────────────────────────────────────────────
 
 const gotTheLock = app.requestSingleInstanceLock()
+const quitForUpdate = process.argv?.includes('--quit-for-update') || false
 if (!gotTheLock) {
   app.quit()
+} else if (quitForUpdate) {
+  app.whenReady().then(async () => {
+    backendManager = new BackendManager((status, message) => console.log(`[backend-manager] ${status}: ${message}`))
+    const stopped = await backendManager.stopExisting()
+    app.exit(stopped ? 0 : 1)
+  }).catch(error => { console.error(`[backend-manager] Update shutdown failed: ${error.message}`); app.exit(1) })
 } else {
-  app.on('second-instance', () => {
+  app.on('second-instance', async (_event, commandLine) => {
+    if (commandLine?.includes('--quit-for-update')) {
+      const stopped = !backendManager || await backendManager.stop(true, true)
+      if (!stopped) return
+      app.isQuitting = true
+      app.quit()
+      return
+    }
+    if (isHiddenTest) return
     if (mainWindow) {
       mainWindow.show()
       if (mainWindow.isMinimized()) mainWindow.restore()
@@ -679,19 +744,17 @@ if (!gotTheLock) {
 
 // ── App lifecycle ───────────────────────────────────────────────────
 
-app.whenReady().then(async () => {
+if (gotTheLock && !quitForUpdate) app.whenReady().then(async () => {
   createWindow()
-  createTray()
+  if (!isHiddenTest) createTray()
 
   // Hold the suspension blocker only while there's real work (recording or
-  // processing). Re-checked every 30s; resolves to idle if the backend is down.
-  setInterval(refreshPowerBlocker, 30000)
-  refreshPowerBlocker()
+  // processing). The HUD's status sample also drives the suspension blocker.
   // Main-process reconciliation is independent of the hidden/occluded React
   // renderer. This prevents the HUD timer from freezing and guarantees REC is
   // cleared within two seconds after the backend finalizes a recording.
-  setInterval(reconcileOverlayFromBackend, 2000)
-  reconcileOverlayFromBackend()
+  // Hidden validation has no HUD or tray and needs neither polling loop.
+  startDesktopStatusPolling(isHiddenTest, setInterval, reconcileOverlayFromBackend)
 
   // Auto-updater — uncomment when code signing + GitHub releases are configured
   // initAutoUpdater(mainWindow)
@@ -703,7 +766,7 @@ app.whenReady().then(async () => {
   })
 
   if (!isDev) {
-    mainWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(`
+    await mainWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(`
       <!DOCTYPE html>
       <html><head><style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -828,7 +891,7 @@ app.whenReady().then(async () => {
     if (started) {
       await loadRenderer()
     } else {
-      mainWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(`
+      await mainWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(`
         <!DOCTYPE html>
         <html><head><style>
           body { margin: 0; background: #050508; color: #ff4444; font-family: 'Consolas', 'Courier New', monospace;
@@ -840,7 +903,7 @@ app.whenReady().then(async () => {
         </style></head><body>
           <p class="title">RUNLOG.EXE</p>
           <p class="err">// BACKEND.ERROR</p>
-          <p>Could not start the Python backend.<br>Make sure Python 3.12+ is installed and on PATH.</p>
+          <p>Could not start the Python backend.<br>Run install.bat to prepare the private application runtime.</p>
         </body></html>
       `)}`)
     }
@@ -849,7 +912,7 @@ app.whenReady().then(async () => {
   console.log('=== runlog.exe ===')
   console.log('  Background capture engine active')
   console.log('  Recording starts when deployment screen is detected')
-})
+}).catch(error => showFatalRendererError('STARTUP.FAILED', error.message))
 
 app.on('will-quit', () => {
   // Explicit quit/relaunch paths await graceful finalization before reaching
@@ -860,18 +923,54 @@ app.on('will-quit', () => {
 app.on('window-all-closed', () => {})
 
 app.on('activate', () => {
+  if (!gotTheLock || quitForUpdate || isHiddenTest) return
   if (BrowserWindow.getAllWindows().length === 0) createWindow()
   else mainWindow.show()
 })
 
 // ── IPC ─────────────────────────────────────────────────────────────
 
-ipcMain.on('window-minimize', () => mainWindow?.minimize())
-ipcMain.on('window-maximize', () => {
+function restrictNavigation(window, allowed) {
+  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  window.webContents.on('will-navigate', (event, url) => {
+    if (!allowed(url)) event.preventDefault()
+  })
+  window.webContents.on('will-redirect', (event, url) => {
+    if (!allowed(url)) event.preventDefault()
+  })
+  window.webContents.on('will-attach-webview', event => event.preventDefault())
+}
+
+function onMainMessage(channel, handler) {
+  ipcMain.on(channel, (event, ...args) => {
+    if (!isTrustedMainFrame(event, mainWindow, rendererEntry, isDev)) {
+      if (channel === 'get-api-base-url' || channel === 'get-api-token') event.returnValue = null
+      return
+    }
+    try {
+      const result = handler(event, ...args)
+      if (result && typeof result.catch === 'function') {
+        result.catch(error => console.error(`[ipc] ${channel}: ${error.message}`))
+      }
+    } catch (error) {
+      console.error(`[ipc] ${channel}: ${error.message}`)
+    }
+  })
+}
+
+function handleMainMessage(channel, handler) {
+  ipcMain.handle(channel, (event, ...args) => {
+    if (!isTrustedMainFrame(event, mainWindow, rendererEntry, isDev)) throw new Error('Untrusted renderer request')
+    return handler(event, ...args)
+  })
+}
+
+onMainMessage('window-minimize', () => mainWindow?.minimize())
+onMainMessage('window-maximize', () => {
   if (mainWindow?.isMaximized()) mainWindow.unmaximize()
   else mainWindow?.maximize()
 })
-ipcMain.on('window-close', async () => {
+onMainMessage('window-close', async () => {
   const activeCount = await checkProcessingActive()
   if (activeCount > 0 && mainWindow && !mainWindow.isDestroyed()) {
     const { response } = await dialog.showMessageBox(mainWindow, {
@@ -894,10 +993,14 @@ ipcMain.on('window-close', async () => {
     mainWindow?.hide()
   }
 })
-ipcMain.on('get-api-base-url', (event) => {
+onMainMessage('get-api-base-url', (event) => {
   event.returnValue = isDev ? '' : `http://127.0.0.1:${API_PORT}`
 })
-ipcMain.on('overlay-toggle', (_event, enabled) => {
+onMainMessage('get-api-token', (event) => {
+  event.returnValue = backendManager?.apiToken || ''
+})
+onMainMessage('overlay-toggle', (_event, enabled) => {
+  if (typeof enabled !== 'boolean') return
   const settings = loadOverlaySettings()
   settings.enabled = enabled
   saveOverlaySettings(settings)
@@ -909,7 +1012,7 @@ ipcMain.on('overlay-toggle', (_event, enabled) => {
     overlayWindow = null
   }
 })
-ipcMain.on('overlay-preview', () => {
+onMainMessage('overlay-preview', () => {
   if (overlayWindow) {
     overlayPreviewUntil = 0
     overlayWindow.close()
@@ -920,7 +1023,8 @@ ipcMain.on('overlay-preview', () => {
     updateOverlay('active', 'PREVIEW')
   }
 })
-ipcMain.on('overlay-set-corner', (_event, corner) => {
+onMainMessage('overlay-set-corner', (_event, corner) => {
+  if (!['top-left', 'top-center', 'top-right', 'bottom-left', 'bottom-center', 'bottom-right'].includes(corner)) return
   const settings = loadOverlaySettings()
   settings.corner = corner
   delete settings.customX
@@ -933,7 +1037,8 @@ ipcMain.on('overlay-set-corner', (_event, corner) => {
     setOverlayAlign(corner)
   }
 })
-ipcMain.on('overlay-nudge', (_event, direction) => {
+onMainMessage('overlay-nudge', (_event, direction) => {
+  if (!['up', 'down', 'left', 'right'].includes(direction)) return
   if (!overlayWindow) return
   const { screen } = require('electron')
   const display = screen.getPrimaryDisplay()
@@ -947,19 +1052,21 @@ ipcMain.on('overlay-nudge', (_event, direction) => {
   if (direction === 'right') x = Math.min(wa.x + wa.width - bounds.width, x + step)
   overlayWindow.setBounds({ x, y, width: bounds.width, height: bounds.height })
   // Auto-align based on position
-  const xPct = (x - wa.x) / (wa.width - bounds.width) * 100
-  const yPct = (y - wa.y) / (wa.height - bounds.height) * 100
+  const xPct = (x - wa.x) / Math.max(1, wa.width - bounds.width) * 100
+  const yPct = (y - wa.y) / Math.max(1, wa.height - bounds.height) * 100
   const autoCorner = (yPct < 50 ? 'top' : 'bottom') + '-' + (xPct > 66 ? 'right' : xPct > 33 ? 'center' : 'left')
   setOverlayAlign(autoCorner)
   // Save custom position
   const settings = loadOverlaySettings()
-  settings.customX = x
-  settings.customY = y
+  settings.customX = Math.max(0, Math.min(100, xPct))
+  settings.customY = Math.max(0, Math.min(100, yPct))
+  settings.corner = 'custom'
   saveOverlaySettings(settings)
 })
-ipcMain.handle('overlay-get-settings', () => loadOverlaySettings())
+handleMainMessage('overlay-get-settings', () => loadOverlaySettings())
 
-ipcMain.on('overlay-set-opacity', (_event, opacity) => {
+onMainMessage('overlay-set-opacity', (_event, opacity) => {
+  if (typeof opacity !== 'number' || !Number.isFinite(opacity) || opacity < 0 || opacity > 100) return
   const settings = loadOverlaySettings()
   settings.opacity = opacity
   saveOverlaySettings(settings)
@@ -968,35 +1075,41 @@ ipcMain.on('overlay-set-opacity', (_event, opacity) => {
   }
 })
 
-ipcMain.on('overlay-set-size', (_event, size) => {
+onMainMessage('overlay-set-size', (_event, size) => {
+  if (!Object.prototype.hasOwnProperty.call(OVERLAY_SIZES, size)) return
   const settings = loadOverlaySettings()
   settings.size = size
   saveOverlaySettings(settings)
   if (overlayWindow) {
     const dims = OVERLAY_SIZES[size] || OVERLAY_SIZES.medium
-    const bounds = overlayWindow.getBounds()
+    const position = getOverlayPosition(settings.corner)
     const oh = dims.height + 28
     overlayWindow.setMinimumSize(100, oh)
     overlayWindow.setMaximumSize(600, oh)
-    overlayWindow.setBounds({ x: bounds.x, y: bounds.y, width: OVERLAY_WIN_WIDTH, height: oh })
+    overlayWindow.setBounds({ x: position.x, y: position.y, width: OVERLAY_WIN_WIDTH, height: oh })
     overlayWindow.webContents.send('overlay-resize', dims.fontSize, dims.height)
   }
 })
 
-ipcMain.on('overlay-set-close-when-done', (_event, enabled) => {
+onMainMessage('overlay-set-close-when-done', (_event, enabled) => {
+  if (typeof enabled !== 'boolean') return
   const settings = loadOverlaySettings()
   settings.closeWhenDone = Boolean(enabled)
   saveOverlaySettings(settings)
 })
 
-ipcMain.on('overlay-set-auto-hide-main', (_event, enabled) => {
+onMainMessage('overlay-set-auto-hide-main', (_event, enabled) => {
+  if (typeof enabled !== 'boolean') return
   const settings = loadOverlaySettings()
   settings.autoHideMain = Boolean(enabled)
   saveOverlaySettings(settings)
 })
 
 let _overlayPosTimeout = null
-ipcMain.on('overlay-set-position', (_event, xPercent, yPercent) => {
+onMainMessage('overlay-set-position', (_event, xPercent, yPercent) => {
+  if (!Number.isFinite(xPercent) || !Number.isFinite(yPercent)) return
+  xPercent = Math.max(0, Math.min(100, xPercent))
+  yPercent = Math.max(0, Math.min(100, yPercent))
   // Move overlay window if it exists
   if (overlayWindow) {
     const { screen } = require('electron')
@@ -1023,21 +1136,30 @@ ipcMain.on('overlay-set-position', (_event, xPercent, yPercent) => {
   }, 500)
 })
 
-ipcMain.on('open-file', (_event, filePath) => {
+onMainMessage('open-file', async (_event, filePath) => {
+  if (isHiddenTest) return
   const { shell } = require('electron')
-  if (filePath && fs.existsSync(filePath)) {
-    shell.openPath(filePath)
-  }
+  const current = loadDesktopSettings()
+  const storageRoots = [
+    path.join(app.getPath('userData'), 'marathon', 'data'),
+    initialDesktopSettings.storage_path,
+    current.storage_path,
+  ].filter(root => typeof root === 'string' && path.isAbsolute(root))
+  const mediaRoots = storageRoots.flatMap(root => ['clips', 'recordings', 'media_uploads'].map(folder => path.join(root, folder)))
+  const owned = await ownedMediaPath(filePath, mediaRoots)
+  if (!owned) return
+  const error = await shell.openPath(owned)
+  if (error) console.error(`[shell] ${error}`)
 })
 
-ipcMain.on('open-url', (_event, url) => {
+onMainMessage('open-url', (_event, url) => {
+  if (isHiddenTest) return
   const { shell } = require('electron')
-  if (url && (url.startsWith('https://') || url.startsWith('http://'))) {
-    shell.openExternal(url)
-  }
+  const allowed = externalUrl(url)
+  if (allowed) return shell.openExternal(allowed)
 })
 
-ipcMain.on('app-relaunch', async () => {
+onMainMessage('app-relaunch', async () => {
   // Restart the app — used by SYS.CONFIG when a setting requires a process bounce
   // (P1/P2 worker counts and storage_path are set at engine startup).
   const canQuit = await confirmQuitIfProcessing()

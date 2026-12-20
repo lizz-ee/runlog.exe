@@ -1,0 +1,15 @@
+{
+  "source": "Official EasyOCR release model distributions",
+  "models": [
+    {
+      "filename": "craft_mlt_25k.pth",
+      "sha256": "4a5efbfb48b4081100544e75e1e2b57f8de3d84f213004b14b85fd4b3748db17",
+      "url": "https://github.com/JaidedAI/EasyOCR/releases/download/pre-v1.1.6/craft_mlt_25k.zip"
+    },
+    {
+      "filename": "english_g2.pth",
+      "sha256": "e2272681d9d67a04e2dff396b6e95077bc19001f8f6d3593c307b9852e1c29e8",
+      "url": "https://github.com/JaidedAI/EasyOCR/releases/download/v1.3/english_g2.zip"
+    }
+  ]
+}

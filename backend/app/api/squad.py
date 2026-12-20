@@ -3,9 +3,37 @@ from sqlalchemy.orm import Session, load_only
 
 from ..database import get_db
 from ..models import Run
-from ..utils import calc_kd, calc_survival_rate
+from ..utils import observed_kd, observed_outcomes, observed_total
 
 router = APIRouter()
+
+
+def squad_members_for_runs(runs):
+    """Resolve bare OCR names only when their full discriminator is unambiguous."""
+    full_tags = {}
+    for run in runs:
+        names = list(run.squad_members or []) + [run.player_gamertag]
+        for name in names:
+            if isinstance(name, str) and "#" in name:
+                normalized = name.strip().casefold()
+                full_tags.setdefault(normalized.split("#")[0], set()).add(normalized)
+
+    def identity(name):
+        normalized = name.strip().casefold()
+        alternatives = full_tags.get(normalized, set())
+        return next(iter(alternatives)) if "#" not in normalized and len(alternatives) == 1 else normalized
+
+    for run in runs:
+        self_identity = identity(run.player_gamertag) if run.player_gamertag else None
+        members = {}
+        for name in run.squad_members or []:
+            if not isinstance(name, str) or not name.strip():
+                continue
+            key = identity(name)
+            if key != self_identity and (key not in members or "#" in name):
+                members[key] = name.strip()
+        for key, display in members.items():
+            yield run, key, display
 
 
 @router.get("/stats")
@@ -20,71 +48,45 @@ def get_squad_stats(limit: int = Query(7, ge=1, le=7), db: Session = Depends(get
     if not runs:
         return []
 
-    # Get the MOST COMMON player gamertag as self (avoids misidentified squad mates)
-    from sqlalchemy import func
-    most_common = db.query(Run.player_gamertag, func.count(Run.player_gamertag).label('cnt')) \
-        .filter(Run.player_gamertag.isnot(None)) \
-        .group_by(Run.player_gamertag).order_by(func.count(Run.player_gamertag).desc()).first()
-    if most_common:
-        base_self = most_common[0].split('#')[0].lower()
-        self_tags = {base_self, most_common[0].lower()}
-    else:
-        self_tags = set()
+    runs_by_mate = {}
+    display_names = {}
+    for run, key, name in squad_members_for_runs(runs):
+        runs_by_mate.setdefault(key, []).append(run)
+        if key not in display_names or "#" in name:
+            display_names[key] = name
 
-    # Aggregate stats per squad mate (normalize gamertags — strip #tag for grouping)
-    mates: dict[str, dict] = {}
-    for r in runs:
-        if not r.squad_members or not isinstance(r.squad_members, list):
-            continue
-        for name in r.squad_members:
-            if not name:
-                continue
-            base_name = name.split('#')[0].lower()
-            if base_name in self_tags or name.lower() in self_tags:
-                continue
-            # Group by base name (before #) so "Nightjar" and "Nightjar#0003" merge
-            key = base_name
-            if key not in mates:
-                mates[key] = {
-                    "gamertag": name,  # keep the most detailed version
-                    "runs": 0, "survived": 0,
-                    "pve_kills": 0, "pvp_kills": 0, "deaths": 0, "revives": 0,
-                    "loot": 0, "time": 0,
-                }
-            # Update gamertag to the version with # tag if available
-            if '#' in name and '#' not in mates[key]["gamertag"]:
-                mates[key]["gamertag"] = name
-            m = mates[key]
-            m["runs"] += 1
-            m["survived"] += 1 if r.survived else 0
-            m["pve_kills"] += r.combatant_eliminations or 0
-            m["pvp_kills"] += r.runner_eliminations or 0
-            m["deaths"] += r.deaths or 0
-            m["revives"] += r.crew_revives or 0
-            m["loot"] += r.loot_value_total or 0
-            m["time"] += r.duration_seconds or 0
+    overall_survival = observed_outcomes(runs)["survival_rate"]
+    mates = []
+    for key, shared_runs in runs_by_mate.items():
+        outcomes = observed_outcomes(shared_runs)
+        survival = outcomes["survival_rate"]
+        mate = {"gamertag": display_names[key], "runs": len(shared_runs), **outcomes}
+        mate["survival_diff"] = round(survival - overall_survival, 1) if survival is not None else None
+        mate["kd"], mate["known_kd_samples"] = observed_kd(shared_runs)
 
-    # Calculate derived stats
-    total_runs = len(runs)
-    total_survived = sum(1 for r in runs if r.survived)
-    overall_survival = calc_survival_rate(total_survived, total_runs)
+        for field, source in (
+            ("pve_kills", "combatant_eliminations"), ("pvp_kills", "runner_eliminations"),
+            ("deaths", "deaths"), ("revives", "crew_revives"),
+            ("loot", "loot_value_total"), ("time", "duration_seconds"),
+        ):
+            values = [value for run in shared_runs if (value := getattr(run, source)) is not None]
+            mate[field] = sum(values) if values else None
+            mate[f"known_{field}"] = len(values)
 
-    for m in mates.values():
-        m["survival_rate"] = calc_survival_rate(m["survived"], m["runs"])
-        m["survival_diff"] = round(m["survival_rate"] - overall_survival, 1)
-        total_kills = m["pve_kills"] + m["pvp_kills"]
-        m["kills"] = total_kills
-        m["kd"] = calc_kd(m["pvp_kills"], m["deaths"])
-        m["avg_loot"] = round(m["loot"] / m["runs"]) if m["runs"] else 0
-        m["avg_kills"] = round(total_kills / m["runs"], 1) if m["runs"] else 0
-        m["avg_time"] = round(m["time"] / m["runs"]) if m["runs"] else 0
+        complete_kills = [
+            run.combatant_eliminations + run.runner_eliminations for run in shared_runs
+            if run.combatant_eliminations is not None and run.runner_eliminations is not None
+        ]
+        mate["known_kills"] = len(complete_kills)
+        mate["kills"] = observed_total(complete_kills)
+        mate["avg_kills"] = round(mate["kills"] / len(complete_kills), 1) if complete_kills else None
+        for field in ("loot", "time"):
+            known = mate[f"known_{field}"]
+            mate[f"avg_{field}"] = round(mate[field] / known) if known else None
 
-    # Weighted score: runs * (20% frequency + 50% survival + 30% loot)
-    # Survival dominates, loot is critical (extraction shooter), frequency rewards loyalty
-    for m in mates.values():
-        surv_factor = m["survival_rate"] / 100  # 0.0 to 1.0
-        loot_factor = min(m["avg_loot"] / 5000, 1.0) if m["avg_loot"] > 0 else 0  # caps at $5k
-        m["score"] = round(m["runs"] * (0.20 + 0.50 * surv_factor + 0.30 * loot_factor), 2)
+        # Retain the original ranking weights for frequency, survival and loot.
+        loot_factor = max(0, min((mate["avg_loot"] or 0) / 5000, 1))
+        mate["score"] = round(len(shared_runs) * (0.20 + 0.50 * (survival or 0) / 100 + 0.30 * loot_factor), 2)
+        mates.append(mate)
 
-    sorted_mates = sorted(mates.values(), key=lambda x: x["score"], reverse=True)
-    return sorted_mates[:limit]
+    return sorted(mates, key=lambda mate: (-mate["score"], mate["gamertag"].casefold()))[:limit]

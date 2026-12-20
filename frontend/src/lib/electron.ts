@@ -27,9 +27,11 @@ export interface OverlaySettings {
 }
 
 interface RunlogBridge {
-  onScreenshotParsed: (callback: (event: ScreenshotEvent) => void) => void
-  onAutoCaptureEvent: (callback: (event: AutoCaptureEvent) => void) => void
+  onScreenshotParsed: (callback: (event: ScreenshotEvent) => void) => () => void
+  onAutoCaptureEvent: (callback: (event: AutoCaptureEvent) => void) => () => void
+  onMatchRecording: (callback: (recording: boolean) => void) => () => void
   getApiBaseUrl: () => string
+  getApiToken: () => string
   windowMinimize: () => void
   windowMaximize: () => void
   windowClose: () => void
@@ -60,14 +62,18 @@ export function getApiBaseUrl(): string {
   return window.runlog?.getApiBaseUrl?.() ?? ''
 }
 
+export function getApiToken(): string {
+  return window.runlog?.getApiToken?.() ?? ''
+}
+
 export function onScreenshotParsed(callback: (event: ScreenshotEvent) => void) {
   if (window.runlog) {
-    window.runlog.onScreenshotParsed(callback)
+    return window.runlog.onScreenshotParsed(callback)
   }
 }
 
 export function onAutoCaptureEvent(callback: (event: AutoCaptureEvent) => void) {
   if (window.runlog) {
-    window.runlog.onAutoCaptureEvent(callback)
+    return window.runlog.onAutoCaptureEvent(callback)
   }
 }

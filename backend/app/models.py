@@ -4,7 +4,8 @@ from datetime import datetime, timezone
 def _utcnow():
     return datetime.now(timezone.utc)
 from sqlalchemy import (
-    Column, Integer, String, Boolean, Float, Text, DateTime, ForeignKey, JSON
+    Column, Integer, String, Boolean, Float, Text, DateTime, ForeignKey, JSON,
+    func, insert, literal, select,
 )
 from sqlalchemy.orm import relationship
 
@@ -22,6 +23,16 @@ class Runner(Base):
 
     loadouts = relationship("Loadout", back_populates="runner")
     runs = relationship("Run", back_populates="runner")
+
+    @classmethod
+    def for_shell(cls, db, name: str, *, create: bool = True):
+        match = func.lower(cls.name) == name.casefold()
+        if create:
+            # SQLite checks and inserts in one write statement even across sessions.
+            already_exists = select(cls.id).where(match).exists()
+            db.execute(insert(cls.__table__).from_select(
+                ["name"], select(literal(name)).where(~already_exists)))
+        return db.scalar(select(cls).where(match).order_by(cls.id).limit(1))
 
 
 class Weapon(Base):
@@ -62,14 +73,14 @@ class Run(Base):
     map_variant = Column(String(20), nullable=True, index=True)  # Dire Marsh: Day | Night
     date = Column(DateTime, default=_utcnow, index=True)
     survived = Column(Boolean, nullable=True, index=True)
-    kills = Column(Integer, default=0)
-    combatant_eliminations = Column(Integer, default=0)
-    runner_eliminations = Column(Integer, default=0)
-    deaths = Column(Integer, default=0)
-    assists = Column(Integer, default=0)
-    crew_revives = Column(Integer, default=0)
+    kills = Column(Integer, nullable=True)
+    combatant_eliminations = Column(Integer, nullable=True)
+    runner_eliminations = Column(Integer, nullable=True)
+    deaths = Column(Integer, nullable=True)
+    assists = Column(Integer, nullable=True)
+    crew_revives = Column(Integer, nullable=True)
     loot_extracted = Column(JSON, nullable=True)
-    loot_value_total = Column(Float, default=0.0)
+    loot_value_total = Column(Float, nullable=True)
     duration_seconds = Column(Integer, nullable=True)
     squad_size = Column(Integer, nullable=True)
     squad_members = Column(JSON, nullable=True)
@@ -94,6 +105,14 @@ class Run(Base):
     session_id = Column(Integer, ForeignKey("sessions.id"), nullable=True, index=True)
     spawn_point_id = Column(Integer, ForeignKey("spawn_points.id"), nullable=True, index=True)
     created_at = Column(DateTime, default=_utcnow)
+
+    game_id = Column(String(100), nullable=False, default="marathon", server_default="marathon", index=True)
+    profile_version = Column(String(100), nullable=True)
+    capture_mode = Column(String(20), nullable=False, default="video", server_default="video")
+    capture_source = Column(String(1000), nullable=True, unique=True, index=True)
+    field_evidence = Column(JSON, nullable=True)
+    field_overrides = Column(JSON, nullable=True)
+    needs_review = Column(Boolean, nullable=False, default=False, server_default="0", index=True)
 
     runner = relationship("Runner", back_populates="runs")
     loadout = relationship("Loadout", back_populates="runs")

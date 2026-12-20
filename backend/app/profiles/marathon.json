@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "id": "marathon",
+  "name": "Marathon",
+  "version": "2026.11.5",
+  "window_titles": ["marathon"],
+  "process_names": ["Marathon.exe"],
+  "regions": {
+    "hud": [0.0, 0.0, 0.72, 0.14],
+    "lobby": [0.33, 0.55, 0.67, 0.96],
+    "crew": [0.14, 0.50, 0.88, 0.70],
+    "deploy": [0.35, 0.38, 0.65, 0.65],
+    "endgame": [0.28, 0.12, 0.72, 0.235],
+    "killfeed": [0.01, 0.15, 0.30, 0.38]
+  },
+  "stat_labels": {
+    "combatant_eliminations": ["Combatant Eliminations"],
+    "runner_eliminations": ["Runner Eliminations"],
+    "crew_revives": ["Crew Revives"],
+    "loot_value_total": ["Inventory Value"],
+    "duration_seconds": ["Run Time"]
+  },
+  "required_fields": ["survived", "combatant_eliminations", "runner_eliminations", "crew_revives", "loot_value_total", "duration_seconds"],
+  "maps": ["Perimeter", "Outpost", "Dire Marsh", "Cryo Archive"],
+  "shells": ["Assassin", "Bishop", "Destroyer", "Recon", "Rook", "Sentinel", "Thief", "Triage", "Vandal"],
+  "shell_release_dates": {"Bishop": "2026-12-08"},
+  "anchors": {
+    "extracted": ["EXFILTRATED", "EXIT SUCCESSFUL"],
+    "eliminated": ["ELIMINATED", "NEURAL LINK SEVERED"],
+    "complete": ["RUN COMPLETE", "RUN_COMPLETE"],
+    "in_run": ["EXFILS LOADING", "MINUTES REMAIN", "SIGNAL JAMMED", "REINFORCEMENTS INCOMING"],
+    "prepare": ["PREPARE"],
+    "ready_up": ["READY UP", "READY_UP", "READYUP"]
+  },
+  "lifecycle_contexts": {
+    "lobby": ["SHELLS", "VAULT", "ARMORY", "FACTIONS"],
+    "loadout": ["LOADOUT", "SHELL", "SHELLS", "PRIMARY WEAPON", "SECONDARY WEAPON"],
+    "crew": ["CREW", "SOLO", "DUO", "DUOS", "TRIO", "TRIOS"],
+    "deployment": ["COLONY", "RESTRICTED", "TCIV", "TCIU"],
+    "report": ["COMBATANT ELIMINATIONS", "RUNNER ELIMINATIONS", "CREW REVIVES", "INVENTORY VALUE", "RUN TIME"]
+  }
+}

@@ -10,6 +10,7 @@ Layer 2 of the alpha highlight detection pipeline.
 """
 
 import logging
+import math
 import os
 import subprocess
 import tempfile
@@ -17,6 +18,9 @@ import wave
 from dataclasses import dataclass
 
 import numpy as np
+
+from ..highlight_media import run_media, sampling_info
+from ..processing_control import checkpoint
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +47,7 @@ class AudioAnalyzer:
         return root + "_audio.wav"
 
     def _resample_if_needed(self, audio: np.ndarray, source_rate: int) -> np.ndarray:
+        checkpoint()
         if source_rate == self.sample_rate or len(audio) == 0:
             return audio.astype(np.float32, copy=False)
 
@@ -68,16 +73,24 @@ class AudioAnalyzer:
                 sr = wav.getframerate()
                 sample_width = wav.getsampwidth()
                 channels = wav.getnchannels()
-                n_frames = wav.getnframes()
-                raw = wav.readframes(n_frames)
+                if sample_width != 2:
+                    logger.info("Unsupported audio sample width: %s bytes", sample_width)
+                    return None
 
-            if sample_width != 2:
-                logger.info("Unsupported audio sample width: %s bytes", sample_width)
-                return None
-
-            audio = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
-            if channels > 1:
-                audio = audio.reshape(-1, channels).mean(axis=1)
+                n_frames = min(wav.getnframes(), os.path.getsize(wav_path) // (sample_width * channels))
+                audio = np.empty(n_frames, dtype=np.float32)
+                offset = 0
+                while offset < n_frames:
+                    checkpoint()
+                    raw = wav.readframes(min(n_frames - offset, sr * 4))
+                    if not raw:
+                        break
+                    samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+                    if channels > 1:
+                        samples = samples.reshape(-1, channels).mean(axis=1)
+                    audio[offset:offset + len(samples)] = samples
+                    offset += len(samples)
+                audio = audio[:offset]
 
             if len(audio) == 0:
                 logger.info("Audio track has zero samples")
@@ -97,36 +110,58 @@ class AudioAnalyzer:
 
         Returns None if video has no audio data.
         """
-        if audio_path and os.path.exists(audio_path):
+        if audio_path and os.path.exists(audio_path) and not os.path.exists(audio_path + ".recording"):
             audio = self._read_wav(audio_path)
             if audio is not None:
                 return audio
             logger.info("Sidecar audio unreadable, falling back to embedded audio")
 
-        sidecar = self.sidecar_path_for(video_path)
-        if os.path.exists(sidecar):
-            audio = self._read_wav(sidecar)
-            if audio is not None:
-                return audio
-            logger.info("Sidecar audio unreadable, falling back to embedded audio")
+        # The processing lane embeds clock-aligned audio before detection. A
+        # conventional WAV beside the source may start earlier/later, so silently
+        # preferring it would move combat events away from their video frames.
 
         if os.path.splitext(video_path)[1].lower() == ".wav":
+            if os.path.exists(video_path + ".recording"):
+                return None
             return self._read_wav(video_path)
 
         with tempfile.NamedTemporaryFile(suffix='.wav', delete=False) as tmp:
             tmp_path = tmp.name
 
         try:
+            # HUD timestamps start at the first displayed video frame. WAV has
+            # no packet timestamps, so materialize audio gaps before discarding
+            # its clock. Explicit aligned sidecars have already been handled.
+            video = next((s for s in sampling_info(video_path).get("streams", [])
+                          if not s.get("disposition", {}).get("attached_pic")), {})
+            input_clock = []
+            filters = []
+            try:
+                origin = float(video["start_time"])
+                if math.isfinite(origin):
+                    input_clock = ["-copyts"]
+                    filters.append(f"asetpts=PTS-({origin:.9f})/TB")
+            except (KeyError, TypeError, ValueError):
+                pass
+            try:
+                duration = float(video["duration"])
+                if math.isfinite(duration) and duration > 0:
+                    filters.append(f"atrim=end={duration:.9f}")
+            except (KeyError, TypeError, ValueError):
+                pass
+            filters.append(f"aresample={self.sample_rate}:async=1:first_pts=0")
             cmd = [
-                'ffmpeg', '-y', '-hide_banner', '-loglevel', 'error',
+                'ffmpeg', '-nostdin', '-y', '-hide_banner', '-loglevel', 'error',
+                '-threads', '1', '-filter_threads', '1', *input_clock,
                 '-i', os.path.abspath(video_path),
                 '-map', '0:a:0',
+                '-af', ','.join(filters),
                 '-ac', '1',
                 '-ar', str(self.sample_rate),
                 '-c:a', 'pcm_s16le',
                 tmp_path,
             ]
-            result = subprocess.run(cmd, capture_output=True, timeout=120)
+            result = run_media(cmd, timeout=120)
 
             if result.returncode != 0 or not os.path.exists(tmp_path):
                 stderr = result.stderr.decode("utf-8", errors="replace") if result.stderr else ""
@@ -162,10 +197,13 @@ class AudioAnalyzer:
         if n_windows == 0:
             return np.array([])
 
-        # Reshape for vectorized RMS computation
+        # Bound each native array operation and its temporary allocation.
         trimmed = audio[:n_windows * window].reshape(n_windows, window)
-        rms = np.sqrt(np.mean(trimmed ** 2, axis=1))
-        return rms
+        parts = []
+        for start in range(0, n_windows, 16):
+            checkpoint()
+            parts.append(np.sqrt(np.mean(trimmed[start:start + 16] ** 2, axis=1)))
+        return np.concatenate(parts)
 
     def compute_spectral_energy(self, audio: np.ndarray,
                                  window_sec: float = 1.0) -> np.ndarray:
@@ -183,6 +221,7 @@ class AudioAnalyzer:
         cutoff_bin = int(window * 2000 / self.sample_rate)  # 2kHz cutoff
 
         for i in range(n_windows):
+            checkpoint()
             chunk = audio[i * window:(i + 1) * window]
             spectrum = np.abs(np.fft.rfft(chunk))
             total = spectrum.sum()
@@ -214,18 +253,18 @@ class AudioAnalyzer:
         if len(rms) == 0:
             return []
 
-        # Dynamic threshold: mean + N * std
-        threshold = rms.mean() + rms_threshold_std * rms.std()
+        # Capture is decoded as PCM16. A silent process can still produce
+        # +/-1 least-significant bit of dither. Comparing quiet windows only
+        # to each other would turn ordinary noise variation into combat clips.
+        threshold = max(1.0 / 32768, rms.mean() + rms_threshold_std * rms.std())
         loud = rms > threshold
-
-        # Also compute spectral energy for combat classification
-        hf_ratios = self.compute_spectral_energy(audio)
 
         # Find loud second indices
         loud_indices = np.where(loud)[0]
         if len(loud_indices) == 0:
             return []
 
+        hf_ratios = self.compute_spectral_energy(audio)
         # Cluster into segments with gap tolerance
         segments = []
         start = loud_indices[0]
@@ -254,7 +293,7 @@ class AudioAnalyzer:
 
         return AudioSegment(
             start_sec=int(start),
-            end_sec=int(end),
+            end_sec=int(end + 1),
             intensity=round(intensity, 3),
             is_combat=is_combat,
         )

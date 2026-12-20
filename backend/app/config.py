@@ -1,7 +1,7 @@
 import json
 import os
 import shutil
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Data location: AppData/Roaming/runlog/marathon/data/
 # Structure: runlog/<game>/data/ — supports future multi-game expansion
@@ -11,39 +11,42 @@ _DATA_DIR = os.path.join(_RUNLOG_ROOT, "marathon", "data")
 
 # Migrate from old location (marathon-runlog/data/) if it exists
 _OLD_DATA_DIR = os.path.join(_APPDATA, "marathon-runlog", "data")
-if os.path.isdir(_OLD_DATA_DIR) and not os.path.isdir(_DATA_DIR):
-    print(f"[config] Migrating data: {_OLD_DATA_DIR} → {_DATA_DIR}")
-    os.makedirs(os.path.dirname(_DATA_DIR), exist_ok=True)
-    shutil.move(_OLD_DATA_DIR, _DATA_DIR)
-    # Clean up empty old parent dir
-    try:
-        old_parent = os.path.join(_APPDATA, "marathon-runlog")
-        if os.path.isdir(old_parent) and not os.listdir(old_parent):
-            os.rmdir(old_parent)
-    except Exception as e:
-        print(f"[config] Could not clean up old data directory: {e}")
-
-    # Update any absolute paths stored in the database
-    _migrated_db = os.path.join(_DATA_DIR, "runlog.db")
-    if os.path.exists(_migrated_db):
+def initialize_storage():
+    """Initialize managed data folders and migrate the legacy location at startup."""
+    if os.path.isdir(_OLD_DATA_DIR) and not os.path.isdir(_DATA_DIR):
+        print(f"[config] Migrating data: {_OLD_DATA_DIR} → {_DATA_DIR}")
+        os.makedirs(os.path.dirname(_DATA_DIR), exist_ok=True)
+        shutil.move(_OLD_DATA_DIR, _DATA_DIR)
+        # Clean up empty old parent dir
         try:
-            import sqlite3
-            _conn = sqlite3.connect(_migrated_db)
-            _old_str = os.path.join(_APPDATA, "marathon-runlog", "data").replace("/", "\\")
-            _new_str = _DATA_DIR.replace("/", "\\")
-            _conn.execute(
-                "UPDATE runs SET recording_path = REPLACE(recording_path, ?, ?) WHERE recording_path LIKE ?",
-                (_old_str, _new_str, f"%{_old_str}%")
-            )
-            _conn.commit()
-            rows = _conn.total_changes
-            _conn.close()
-            if rows:
-                print(f"[config] Updated {rows} recording path(s) in database")
+            old_parent = os.path.join(_APPDATA, "marathon-runlog")
+            if os.path.isdir(old_parent) and not os.listdir(old_parent):
+                os.rmdir(old_parent)
         except Exception as e:
-            print(f"[config] Path migration warning: {e}")
+            print(f"[config] Could not clean up old data directory: {e}")
 
-os.makedirs(_DATA_DIR, exist_ok=True)
+        # Update any absolute paths stored in the database
+        _migrated_db = os.path.join(_DATA_DIR, "runlog.db")
+        if os.path.exists(_migrated_db):
+            try:
+                import sqlite3
+                _conn = sqlite3.connect(_migrated_db)
+                _old_str = os.path.join(_APPDATA, "marathon-runlog", "data").replace("/", "\\")
+                _new_str = _DATA_DIR.replace("/", "\\")
+                _conn.execute(
+                    "UPDATE runs SET recording_path = REPLACE(recording_path, ?, ?) WHERE recording_path LIKE ?",
+                    (_old_str, _new_str, f"%{_old_str}%")
+                )
+                _conn.commit()
+                rows = _conn.total_changes
+                _conn.close()
+                if rows:
+                    print(f"[config] Updated {rows} recording path(s) in database")
+            except Exception as e:
+                print(f"[config] Path migration warning: {e}")
+
+    os.makedirs(_DATA_DIR, exist_ok=True)
+
 _DB_PATH = os.path.join(_DATA_DIR, "runlog.db").replace("\\", "/")
 _SETTINGS_FILE = os.path.join(_RUNLOG_ROOT, "settings.json")  # Global settings, not per-game
 
@@ -90,8 +93,7 @@ class Settings(BaseSettings):
     database_url: str = f"sqlite:///{_DB_PATH}"
     media_upload_dir: str = os.path.join(_DATA_DIR, "media_uploads")
 
-    class Config:
-        env_file = ".env"
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
 
 settings = Settings()

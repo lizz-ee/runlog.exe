@@ -20,11 +20,23 @@ import os
 import shutil
 import subprocess
 import time
+import threading
+import math
+import uuid
+import hashlib
+import re
+from contextlib import ExitStack
 from datetime import datetime, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from .config import settings
 from . import ai_client
 from . import cli_registry
+from .processing_control import checkpoint, current_interrupt_guard
+from .highlight_media import decode_modes, decode_options, run_media, sampling_info, video_playback_start, write_media
+
+_save_run_lock = threading.RLock()
 
 
 def _check_ffmpeg():
@@ -39,42 +51,25 @@ _check_ffmpeg()
 
 
 
-def _run_claude_cli(cmd: list[str], timeout: int, label: str) -> str:
+def _run_claude_cli(cmd: list[str], timeout: int, label: str, *, child_guard=None) -> str:
     """Run Claude CLI with bounded time and complete stdout/stderr draining."""
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=ai_client.cli_env(),
-    )
-    cli_registry.register(proc)  # abortable if a match starts mid-upload
     try:
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate()
-            raise RuntimeError(f"{label} timed out")
-
-        output = stdout.decode("utf-8", errors="replace").strip() if stdout else ""
-        error_text = stderr.decode("utf-8", errors="replace").strip() if stderr else ""
-        if error_text:
-            print(f"[processor cli stderr] {label}: {error_text[:500]}")
-
-        if ai_client.is_auth_failure(output) or ai_client.is_auth_failure(error_text):
-            raise RuntimeError(
-                "Claude CLI is not authenticated. Go to SYS.CONFIG and click LOGIN, "
-                "or run `claude auth login` in your terminal."
-            )
-
-        if proc.returncode != 0:
-            detail = error_text or output or f"exit code {proc.returncode}"
-            raise RuntimeError(f"{label} failed: {detail[:500]}")
-
-        return output
-    finally:
-        cli_registry.unregister(proc)
+        result = cli_registry.run_command(cmd, timeout=timeout, env=ai_client.cli_env(), child_guard=child_guard)
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(f"{label} timed out") from error
+    output = result.stdout.decode("utf-8", errors="replace").strip()
+    error_text = result.stderr.decode("utf-8", errors="replace").strip()
+    if error_text:
+        print(f"[processor cli stderr] {label}: {error_text[:500]}")
+    if ai_client.is_auth_failure(output) or ai_client.is_auth_failure(error_text):
+        raise RuntimeError(
+            "Claude CLI is not authenticated. Go to SYS.CONFIG and click LOGIN, "
+            "or run `claude auth login` in your terminal."
+        )
+    if result.returncode:
+        detail = error_text or output or f"exit code {result.returncode}"
+        raise RuntimeError(f"{label} failed: {detail[:500]}")
+    return output
 
 
 # -- Frame extraction settings (easy to tune) -------------------------------
@@ -91,11 +86,11 @@ FRAME_FPS_END = 5             # post-match tabs — flip fast, need higher fps
 def _get_video_resolution(video_path: str) -> int | None:
     """Get video width in pixels using ffprobe."""
     try:
-        probe = subprocess.run(
+        probe = run_media(
             ['ffprobe', '-v', 'quiet', '-select_streams', 'v:0',
              '-show_entries', 'stream=width',
              '-of', 'csv=p=0', video_path],
-            capture_output=True, text=True, timeout=10,
+            text=True, timeout=10,
         )
         return int(probe.stdout.strip())
     except Exception as e:
@@ -312,26 +307,20 @@ def _extract_json(text: str) -> dict:
         if fence_match:
             text = fence_match.group(1).strip()
 
-    # Find ALL balanced JSON objects in the text
     candidates = []
-    i = 0
-    while i < len(text):
-        if text[i] == '{':
-            depth = 0
-            for j in range(i, len(text)):
-                if text[j] == '{':
-                    depth += 1
-                elif text[j] == '}':
-                    depth -= 1
-                    if depth == 0:
-                        try:
-                            obj = json.loads(text[i:j + 1])
-                            if isinstance(obj, dict):
-                                candidates.append(obj)
-                        except json.JSONDecodeError:
-                            pass
-                        break
-        i += 1
+    decoder = json.JSONDecoder()
+    position = 0
+    while position < len(text):
+        start = text.find('{', position)
+        if start < 0:
+            break
+        try:
+            value, length = decoder.raw_decode(text[start:])
+            if isinstance(value, dict):
+                candidates.append(value)
+            position = start + length
+        except json.JSONDecodeError:
+            position = start + 1
 
     if not candidates:
         raise ValueError(f"No JSON object found in response: {text[:200]}")
@@ -348,10 +337,10 @@ def _extract_json(text: str) -> dict:
 def _get_video_duration(video_path: str) -> float | None:
     """Get video duration in seconds using ffprobe."""
     try:
-        probe = subprocess.run(
+        probe = run_media(
             ['ffprobe', '-v', 'quiet', '-show_entries', 'format=duration',
              '-of', 'csv=p=0', video_path],
-            capture_output=True, text=True, timeout=10,
+            text=True, timeout=10,
         )
         return float(probe.stdout.strip())
     except Exception as e:
@@ -363,31 +352,70 @@ def _sidecar_audio_path(recording_path: str) -> str:
     return os.path.splitext(recording_path)[0] + "_audio.wav"
 
 
+def _phase2_stats_fingerprint(run) -> str:
+    """Identify the accepted evidence that a generated report describes."""
+    fields = ("game_id", "map_name", "map_variant", "runner_id", "survived", "kills",
+              "combatant_eliminations", "runner_eliminations", "deaths", "crew_revives",
+              "duration_seconds", "loot_value_total", "primary_weapon", "secondary_weapon",
+              "killed_by", "killed_by_weapon", "killed_by_damage", "damage_contributors",
+              "squad_members", "squad_size", "player_gamertag", "player_level", "is_ranked")
+    accepted = {field: getattr(run, field, None) for field in fields}
+    return hashlib.sha256(json.dumps(accepted, sort_keys=True, allow_nan=False).encode("utf-8")).hexdigest()
+
+
 def _has_audio_stream(video_path: str) -> bool:
     try:
-        probe = subprocess.run(
+        probe = run_media(
             ['ffprobe', '-v', 'quiet', '-select_streams', 'a:0',
              '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', video_path],
-            capture_output=True, text=True, timeout=10,
+            text=True, timeout=10,
         )
         return probe.returncode == 0 and "audio" in probe.stdout.lower()
     except Exception:
         return False
 
 
-def _mux_sidecar_audio(recording_path: str) -> bool:
+_audio_mux_lock = threading.Lock()
+
+
+def _mux_sidecar_audio(recording_path: str, audio_source_path: str | None = None,
+                       output_path: str | None = None, preserve_audio: bool = False) -> bool:
     """Mux sidecar WAV into the MP4 with video stream copy.
 
-    Runs only in the heavy processing lane. Leaves the original video untouched
-    if audio is missing, already muxed, or ffmpeg fails.
+    Align the WAV's first sample to the canonical video acquisition clock.
+    The WAV is retained as evidence; replacement is atomic after verification.
     """
-    audio_path = _sidecar_audio_path(recording_path)
+    audio_path = audio_source_path or _sidecar_audio_path(recording_path)
+    from .recording_media import AudioFinalizationPending, _run_ffmpeg
+    if os.path.exists(audio_path + ".recording"):
+        raise AudioFinalizationPending("Waiting for game audio to finish saving")
     if not os.path.exists(recording_path) or not os.path.exists(audio_path):
         return False
-    if _has_audio_stream(recording_path):
+    if _has_audio_stream(recording_path) and output_path is None:
         return True
 
-    tmp_path = recording_path.replace(".mp4", "_muxing.mp4")
+    source_duration = _get_video_duration(recording_path)
+    if not source_duration or source_duration <= 0:
+        return False
+
+    offset = 0.0
+    timing_path = audio_path + ".timing.json"
+    try:
+        if os.path.exists(timing_path):
+            with open(timing_path, encoding="utf-8") as timing_file:
+                timing = json.load(timing_file)
+            offset = float(timing["first_sample_at"]) - float(timing["video_started_at"])
+            if not math.isfinite(offset):
+                raise ValueError("Audio capture clock is invalid")
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        print(f"[audio] Cannot align capture timing: {error}")
+        return False
+    audio_filter = (
+        f"adelay={offset * 1000:.6f}:all=1" if offset >= 0 else
+        f"atrim=start={-offset:.6f},asetpts=PTS-STARTPTS"
+    ) + f",apad=whole_dur={source_duration:.6f}"
+    destination = output_path or recording_path
+    tmp_path = os.path.splitext(destination)[0] + f"_muxing_{uuid.uuid4().hex}.mp4"
     cmd = [
         'ffmpeg', '-y', '-hide_banner', '-loglevel', 'warning',
         '-i', recording_path,
@@ -397,24 +425,32 @@ def _mux_sidecar_audio(recording_path: str) -> bool:
         '-c:v', 'copy',
         '-c:a', 'aac',
         '-b:a', '192k',
-        '-shortest',
+        '-af', audio_filter,
+        '-t', str(source_duration),
         '-movflags', '+faststart',
         tmp_path,
     ]
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-        if result.returncode != 0:
-            print(f"[audio] Mux failed: {result.stderr[:300]}")
-            return False
-        if os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 0 and _has_audio_stream(tmp_path):
-            os.replace(tmp_path, recording_path)
-            print(f"[audio] Muxed sidecar audio into {os.path.basename(recording_path)}")
-            try:
-                os.remove(audio_path)
-                print(f"[audio] Removed sidecar WAV: {os.path.basename(audio_path)}")
-            except Exception as e:
-                print(f"[audio] Sidecar cleanup failed: {e}")
-            return True
+        with _audio_mux_lock:
+            if os.path.exists(audio_path + ".recording"):
+                raise AudioFinalizationPending("Waiting for game audio to finish saving")
+            _run_ffmpeg(cmd, max(300, min(21600, source_duration * 2)))
+            output_duration = _get_video_duration(tmp_path) if os.path.exists(tmp_path) else 0
+            if (
+                source_duration and output_duration
+                and abs(source_duration - output_duration) <= 0.25
+                and os.path.getsize(tmp_path) > 0 and _has_audio_stream(tmp_path)
+            ):
+                os.replace(tmp_path, destination)
+                print(f"[audio] Attached clock-aligned audio to {os.path.basename(destination)}")
+                if not preserve_audio:
+                    try:
+                        os.remove(audio_path)
+                    except OSError as error:
+                        print(f"[audio] Sidecar cleanup failed: {error}")
+                return True
+    except AudioFinalizationPending:
+        raise
     except Exception as e:
         print(f"[audio] Mux error: {e}")
     finally:
@@ -426,7 +462,74 @@ def _mux_sidecar_audio(recording_path: str) -> bool:
     return False
 
 
+def _prepare_recording_media(recording_path: str) -> str:
+    """Create review footage before analysis, preserving source MP4s and WAV."""
+    from .recording_media import normalize_recording_segments, require_closed_audio, remember_review_path
+    canonical = os.path.abspath(recording_path)
+    require_closed_audio(canonical)
+    review = normalize_recording_segments(canonical)
+    audio = _sidecar_audio_path(canonical)
+    audio_usable = True
+    timing_path = audio + ".timing.json"
+    try:
+        if os.path.isfile(timing_path) and os.path.getsize(timing_path) <= 65536:
+            with open(timing_path, encoding="utf-8") as timing_file:
+                timing = json.load(timing_file)
+            if isinstance(timing, dict) and timing.get("recovered") and timing.get("usable_for_mux") is False:
+                audio_usable = False
+                print("[audio] Recovered WAV retained without embedding: " + str(timing.get("error") or "Synchronization clock unavailable"))
+    except (OSError, ValueError):
+        pass
+    if audio_usable and os.path.isfile(audio) and os.path.getsize(audio) > 44 and not _has_audio_stream(review):
+        destination = review
+        if os.path.normcase(review) == os.path.normcase(canonical):
+            destination = os.path.splitext(canonical)[0] + "_complete.mp4"
+            index = 1
+            while os.path.exists(destination):
+                destination = os.path.splitext(canonical)[0] + f"_complete_{index}.mp4"
+                index += 1
+        if not _mux_sidecar_audio(review, audio_source_path=audio, output_path=destination, preserve_audio=True):
+            raise RuntimeError("Audio could not be safely attached to the recording")
+        review = destination
+        remember_review_path(canonical, review)
+    if os.path.normcase(review) != os.path.normcase(canonical):
+        # Hints already use the canonical acquisition clock, which the joined
+        # video preserves. Keep them available to both CLI and API samplers.
+        for suffix in (".events", ".endgame"):
+            source = canonical + suffix
+            if os.path.isfile(source):
+                shutil.copy2(source, review + suffix)
+    return review
+
+
 # -- Frame extraction -------------------------------------------------------
+
+def _extract_frame_batch(command: list[str], timeout: float):
+    """Keep partial JPEGs private and retry only this FFmpeg batch after a match."""
+    destination = Path(command[-1])
+    pattern = destination.name.replace("%04d", "[0-9]*")
+    with TemporaryDirectory(prefix=".runlog-frame-batch-", dir=destination.parent) as private:
+        staging = Path(private)
+
+        def discard_partial():
+            for image in staging.glob(pattern):
+                image.unlink()
+
+        result = run_media([*command[:-1], str(staging / destination.name)],
+                           timeout=timeout, text=True, on_interrupted=discard_partial)
+        if result.returncode == 0:
+            checkpoint()
+            # An adaptive retry may replace a larger previous window. Its old
+            # tail must not leak into the next analyzer input.
+            images = list(staging.glob(pattern))
+            names = {image.name for image in images}
+            for image in images:
+                os.replace(image, destination.parent / image.name)
+            for stale in destination.parent.glob(pattern):
+                if stale.name not in names:
+                    stale.unlink()
+        return result
+
 
 def extract_key_frames(video_path: str, frames_dir: str, video_duration: float) -> str:
     """Extract key frames from start and end of video for Phase 1 analysis.
@@ -449,7 +552,7 @@ def extract_key_frames(video_path: str, frames_dir: str, video_duration: float) 
         '-q:v', '3',
         os.path.join(frames_dir, 'start_%04d.jpg'),
     ]
-    result = subprocess.run(start_cmd, capture_output=True, text=True, timeout=180)
+    result = _extract_frame_batch(start_cmd, timeout=180)
     if result.returncode != 0:
         raise RuntimeError(f"Start frame extraction failed: {result.stderr[:200]}")
 
@@ -465,7 +568,7 @@ def extract_key_frames(video_path: str, frames_dir: str, video_duration: float) 
         '-q:v', '3',
         os.path.join(frames_dir, 'end_%04d.jpg'),
     ]
-    result = subprocess.run(end_cmd, capture_output=True, text=True, timeout=180)
+    result = _extract_frame_batch(end_cmd, timeout=180)
     if result.returncode != 0:
         raise RuntimeError(f"End frame extraction failed: {result.stderr[:200]}")
 
@@ -488,16 +591,27 @@ def _get_frame_paths(frames_dir: str) -> list[str]:
 
 # -- Phase 1 analysis (frames -> stats) ------------------------------------
 
+def _validate_phase1(analysis: dict, *, origin: str = "cloud") -> dict:
+    from .alpha.contracts import validate_extraction
+    from .game_profiles import get_game_profile
+    if not isinstance(analysis, dict) or analysis.get("error"):
+        raise ValueError(analysis.get("error", "Extraction response must be an object")
+                         if isinstance(analysis, dict) else "Extraction response must be an object")
+    return validate_extraction(analysis, profile=get_game_profile(), origin=origin)
+
+
 def _analyze_frames_with_api(frame_paths: list[str], prompt: str) -> dict:
     """Send frame images to Sonnet API as base64 image blocks."""
     print(f"[processor] Sending {len(frame_paths)} frames to Sonnet API...")
+    from .alpha.contracts import ExtractionResponse
     result = ai_client.run_api_prompt(
         prompt,
         images=frame_paths,
         model=ai_client.get_model_config("capture")["api"],
         max_tokens=4096,
+        response_schema=ExtractionResponse,
     )
-    return _extract_json(result)
+    return _validate_phase1(_extract_json(result))
 
 
 def _analyze_frames_with_cli(frame_paths: list[str], prompt: str) -> dict:
@@ -526,7 +640,7 @@ Read ALL of these images, then analyze them and follow these instructions:
     if not output:
         raise RuntimeError("CLI returned no output for Phase 1")
 
-    return _extract_json(output)
+    return _validate_phase1(_extract_json(output))
 
 
 def _maybe_downscale_for_cli(paths, dest_dir, max_edge=1568):
@@ -540,6 +654,7 @@ def _maybe_downscale_for_cli(paths, dest_dir, max_edge=1568):
         return paths
     out = []
     for p in paths:
+        checkpoint()
         try:
             from PIL import Image
             with Image.open(p) as im:
@@ -567,6 +682,18 @@ def _analyze_with_screenshots(deploy_jpg: str, readyup_jpg: str, frames_dir: str
     Call 2: end frames → stats, death, loot
     Merges results into one analysis dict.
     """
+    with ExitStack() as cleanup:
+        cli_dir = None
+        try:
+            from .api.settings_api import get_config_value
+            if get_config_value("cli_downscale_uploads"):
+                cli_dir = cleanup.enter_context(TemporaryDirectory(prefix="runlog_cli_"))
+        except Exception:
+            pass
+        return _analyze_screenshot_batches(deploy_jpg, readyup_jpg, frames_dir, cli_dir)
+
+
+def _analyze_screenshot_batches(deploy_jpg, readyup_jpg, frames_dir, cli_dir):
     from .config import _DATA_DIR
     claude_bin = ai_client.find_cli()
     if not claude_bin:
@@ -576,33 +703,22 @@ def _analyze_with_screenshots(deploy_jpg: str, readyup_jpg: str, frames_dir: str
     screenshot_dir = os.path.dirname(deploy_jpg)
     model = ai_client.get_model_config("capture")["cli"]
 
-    # Opt-in (cli_downscale_uploads, default off): downscale CLI Phase-1 uploads
-    # to 1568px. Off by default — these screenshots feed accuracy-critical stat
-    # reads (kills/loot/spawn-coords) and the API caps at 1568 anyway, so verify
-    # extraction accuracy on real runs before enabling.
-    cli_dir = None
-    try:
-        from .api.settings_api import get_config_value
-        if get_config_value("cli_downscale_uploads"):
-            import tempfile
-            cli_dir = tempfile.mkdtemp(prefix="runlog_cli_")
-    except Exception:
-        cli_dir = None
-
     # =========================================================================
     # Phase 1: Three parallel calls (1A, 2A, 3A)
     # =========================================================================
 
-    def _run_cli_call(prompt, work_dir, label, timeout=120):
+    def _run_cli_call(prompt, work_dir, label, child_guard):
         """Run a CLI call and return parsed JSON or empty dict."""
         cmd = [claude_bin, "-p", prompt, "--model", model,
                "--dangerously-skip-permissions", "--add-dir", work_dir]
         try:
-            text = _run_claude_cli(cmd, timeout=timeout, label=label)
+            text = _run_claude_cli(cmd, timeout=120, label=label, child_guard=child_guard)
             if text:
-                result = _extract_json(text)
+                result = _validate_phase1(_extract_json(text))
                 print(f"[processor] {label}: {result}")
                 return result
+        except cli_registry.Interrupted:
+            raise
         except Exception as e:
             print(f"[processor] {label} failed: {e}")
         return {}
@@ -654,23 +770,24 @@ Return ONLY valid JSON, no explanation."""
 
     imgs_2a = _maybe_downscale_for_cli(imgs_2a, cli_dir)
 
-    # Shell reference images
+    from .game_profiles import get_game_profile, shell_identity_instructions
+    profile = get_game_profile()
+    shell_names = {name.casefold(): name for name in profile["shells"]}
     shell_refs = ""
     backend_dir = os.path.dirname(os.path.dirname(__file__))
     for shell_path_base in [
         os.path.join(backend_dir, "data", "images", "Shells"),
-        os.path.join(backend_dir, "frontend", "src", "assets", "shells"),
+        os.path.join(os.path.dirname(backend_dir), "frontend", "src", "assets", "shells"),
     ]:
         if os.path.isdir(shell_path_base):
             for f in sorted(os.listdir(shell_path_base)):
-                if f.endswith('.png'):
-                    base = f.replace('.png', '')
-                    if '-profile' in base:
-                        display = base.replace('-profile', '').capitalize() + ' (profile view)'
-                    else:
-                        display = base.capitalize() + ' (action pose)'
-                    shell_refs += f"\n- {display}: {os.path.abspath(os.path.join(shell_path_base, f)).replace(chr(92), '/')}"
-            break
+                base, suffix = os.path.splitext(f.casefold())
+                name = shell_names.get(base.removesuffix("-profile"))
+                if name and suffix in (".png", ".webp", ".jpg"):
+                    view = "profile" if base.endswith("-profile") else "action pose"
+                    shell_refs += f"\n- {name} ({view}): {os.path.abspath(os.path.join(shell_path_base, f)).replace(chr(92), '/')}"
+            if shell_refs:
+                break
 
     prompt_2a = f"""Identify the Marathon shell (character class) in these images:
 {chr(10).join(f'- {p}' for p in imgs_2a)}
@@ -678,24 +795,13 @@ Return ONLY valid JSON, no explanation."""
 
 character_crop.jpg shows the character's full upper body. face_crop.jpg shows the small portrait thumbnail from the loadout grid.
 
-The current seven shells are Assassin, Destroyer, Recon, Sentinel, Thief, Triage, and Vandal.
-Rook is a legacy Closed Alpha shell that may still appear in older recordings.
-Cosmetic skins completely change armor, helmet, and colors — do NOT use those.
-Match by FACIAL GEOMETRY only: face shape, eyes, nose, mouth, skin features.
-
-Key features:
-- **Assassin**: hooded, narrow face, glowing red/orange eyes, pale skin
-- **Destroyer**: bulky, full helmet with visor, face often hidden, stocky
-- **Recon**: full helmet with large visor/goggles, robotic, face not visible
-- **Sentinel**: enclosed angular helmet, animated digital faceplate/mask, black tactical neck and shoulder armor
-- **Rook**: masculine, broad jaw, short dark hair or buzzcut, strong brow, clean-shaven or stubble, military bearing
-- **Thief**: East Asian female, dark hair in bun/topknot, facial tattoos on cheek
-- **Triage**: masculine, split-tone skin (light/dark), green eyes, headphones, cross markings
-- **Vandal**: feminine, wider/rounder face, fuller lips, often horns or spiked hair, nose piercing
+{shell_identity_instructions(profile)}
+For an unlabelled portrait, require a clear match to a supplied reference image.
+Cosmetic armor and colors vary. Leave the shell unknown if a reliable match is unavailable.
 
 Return ONLY valid JSON:
 {{
-  "shell_name": "Assassin" or "Destroyer" or "Recon" or "Sentinel" or "Rook" or "Thief" or "Triage" or "Vandal" or null
+  "shell_name": "<matching profile name>" or null
 }}"""
 
     # --- Call 3A: Coordinates ---
@@ -727,25 +833,33 @@ Return ONLY valid JSON:
 DOUBLE-CHECK your reading before returning. If unsure about ANY digit, return null."""
 
     # --- Run all three in parallel ---
-    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from concurrent.futures import ThreadPoolExecutor
     deploy_dir = os.path.dirname(deploy_jpg) if os.path.exists(deploy_jpg) else "."
 
-    futures = {}
+    pending = {key: (prompt, deploy_dir, label) for key, images, prompt, label in (
+        ("1a", imgs_1a, prompt_1a, "Call 1A (Loadout)"),
+        ("2a", imgs_2a, prompt_2a, "Call 2A (Shell)"),
+        ("3a", imgs_3a, prompt_3a, "Call 3A (Coords)"),
+    ) if images}
+    child_guard = current_interrupt_guard()
     with ThreadPoolExecutor(max_workers=3) as pool:
-        if imgs_1a:
-            futures['1a'] = pool.submit(_run_cli_call, prompt_1a, deploy_dir, "Call 1A (Loadout)")
-        if imgs_2a:
-            futures['2a'] = pool.submit(_run_cli_call, prompt_2a, deploy_dir, "Call 2A (Shell)")
-        if imgs_3a:
-            futures['3a'] = pool.submit(_run_cli_call, prompt_3a, deploy_dir, "Call 3A (Coords)")
-
-        for key, future in futures.items():
-            try:
-                result = future.result(timeout=180)
-                if result:
-                    analysis.update(result)
-            except Exception as e:
-                print(f"[processor] Call {key} error: {e}")
+        completed = {}
+        while pending:
+            checkpoint()
+            futures = {key: pool.submit(_run_cli_call, *args, child_guard) for key, args in pending.items()}
+            for key, future in futures.items():
+                try:
+                    completed[key] = future.result()
+                except cli_registry.Interrupted:
+                    if child_guard is not None:
+                        continue  # All children yield before the owner parks or retries.
+                except Exception as e:
+                    print(f"[processor] Call {key} error: {e}")
+                del pending[key]
+        checkpoint()
+        # Preserve the original merge precedence even when a sibling was interrupted.
+        for key in ("1a", "2a", "3a"):
+            analysis.update(completed.get(key, {}))
 
     print(f"[processor] Phase 1 merged: map={analysis.get('map_name')} shell={analysis.get('shell_name')} coords={analysis.get('spawn_coordinates')}")
 
@@ -781,6 +895,7 @@ DOUBLE-CHECK your reading before returning. If unsure about ANY digit, return nu
             endframes_dir = os.path.join(screenshots_dir, "endframes")
             os.makedirs(endframes_dir, exist_ok=True)
             for frame_path in all_end_frames:
+                checkpoint()
                 shutil.copy2(frame_path, os.path.join(endframes_dir, os.path.basename(frame_path)))
             print(f"[processor] Saved {len(all_end_frames)} end frames to {endframes_dir}")
         batches = [all_images[i:i + BATCH_SIZE] for i in range(0, len(all_images), BATCH_SIZE)]
@@ -822,7 +937,7 @@ These are from the END of a Marathon run — stats screens, death screen, loadou
 
             if text2:
                 try:
-                    stats_data = _extract_json(text2)
+                    stats_data = _validate_phase1(_extract_json(text2))
                     # Merge — non-null values from this batch override
                     for key, val in stats_data.items():
                         if val is not None or key not in analysis:
@@ -843,8 +958,6 @@ These are from the END of a Marathon run — stats screens, death screen, loadou
                 print(f"[processor] Still missing: {missing} — sending next batch")
 
     if not analysis:
-        if cli_dir:
-            shutil.rmtree(cli_dir, ignore_errors=True)
         raise RuntimeError("Both CLI calls returned no data")
 
     # Ensure required fields exist
@@ -856,8 +969,6 @@ These are from the END of a Marathon run — stats screens, death screen, loadou
     analysis.setdefault('stats_tab_found', analysis.get('kills') is not None)
     analysis.setdefault('loadout_tab_found', analysis.get('primary_weapon') is not None)
 
-    if cli_dir:
-        shutil.rmtree(cli_dir, ignore_errors=True)
     return analysis
 
 
@@ -874,7 +985,7 @@ def analyze_frames_phase1(frames_dir: str) -> dict:
     print(f"[processor] Phase 1: {len(frame_paths)} total frames extracted")
 
     # API can handle many images — send all
-    if settings.anthropic_api_key:
+    if ai_client.prefer_api():
         try:
             return _analyze_frames_with_api(frame_paths, PHASE1_CALL2_PROMPT)
         except Exception as e:
@@ -921,8 +1032,6 @@ def _merge_analysis(base: dict, retry: dict) -> None:
 def _extract_end_frames(video_path: str, frames_dir: str, start_sec: float, duration: float, fps: float) -> bool:
     """Extract end frames from a specific window. Returns True on success."""
     res = _frame_resolution(video_path)
-    for f in glob_mod.glob(os.path.join(frames_dir, 'end_*.jpg')):
-        os.remove(f)
     cmd = [
         'ffmpeg', '-y', '-hide_banner', '-loglevel', 'warning',
         '-ss', str(start_sec), '-t', str(duration),
@@ -931,7 +1040,7 @@ def _extract_end_frames(video_path: str, frames_dir: str, start_sec: float, dura
         '-q:v', '3',
         os.path.join(frames_dir, 'end_%04d.jpg'),
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    result = _extract_frame_batch(cmd, timeout=60)
     if result.returncode != 0:
         print(f"[processor] FFmpeg end frame extraction failed: {result.stderr[:200]}")
         return False
@@ -1038,8 +1147,6 @@ def _maybe_expand_and_retry(
         chunk_duration = chunk_end - search_offset
         print(f"[processor] Loading screen not found, searching {search_offset:.0f}-{chunk_end:.0f}s...")
 
-        for f in glob_mod.glob(os.path.join(frames_dir, 'start_*.jpg')):
-            os.remove(f)
         res = _frame_resolution(video_path)
         cmd = [
             'ffmpeg', '-y', '-hide_banner', '-loglevel', 'warning',
@@ -1049,7 +1156,7 @@ def _maybe_expand_and_retry(
             '-q:v', '3',
             os.path.join(frames_dir, 'start_%04d.jpg'),
         ]
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        result = _extract_frame_batch(cmd, timeout=60)
         if result.returncode != 0:
             print(f"[processor] FFmpeg start frame chunk failed: {result.stderr[:200]}")
             break
@@ -1195,7 +1302,7 @@ def _verify_hud_events(raw_analysis: str, video_path: str, phase1_context: str) 
             '-vframes', '1', '-q:v', '3', frame_path,
         ]
         try:
-            subprocess.run(cmd, capture_output=True, timeout=15)
+            run_media(cmd, timeout=15)
         except Exception as e:
             print(f"[processor-p2] HUD frame extract failed at {ts}s: {e}")
             continue
@@ -1322,6 +1429,7 @@ Weight: Survival (35%) > Runner Kills (25%) > Loot (15%) > Revives (10%) > PvE K
 Convert timestamps like "0:05:30" or "5:30" to seconds (e.g. 330). Output ONLY the JSON — no commentary, no markdown fences."""
 
     for attempt in range(max_retries + 1):
+        checkpoint()
         cmd = [claude_bin, "-p", format_prompt, "--model", "haiku",
                "--dangerously-skip-permissions"]
         print(f"[processor-p2] Formatter call {attempt + 1}/{max_retries + 1}...")
@@ -1400,18 +1508,6 @@ def _build_hot_zones(events: list[dict], duration: float | None,
             zones.append([start, end])
 
     return [(int(s), int(max(e - s, 1)) + int(s)) for s, e in zones[:max_zones]]
-
-
-def _get_video_duration(video_path: str) -> float | None:
-    try:
-        probe = subprocess.run(
-            ['ffprobe', '-v', 'quiet', '-show_entries',
-             'format=duration', '-of', 'csv=p=0', video_path],
-            capture_output=True, text=True, timeout=10,
-        )
-        return float(probe.stdout.strip())
-    except Exception:
-        return None
 
 
 def _read_endgame_ts(video_path: str) -> float | None:
@@ -1535,6 +1631,7 @@ Output all three steps as plain text. Do NOT output JSON."""
 
     raw_analysis = ""
     try:
+        checkpoint()
         raw_analysis = _run_claude_cli(cmd, timeout=1800, label="Phase 2 analyst")
     except RuntimeError as e:
         raise RuntimeError(str(e)) from e
@@ -1592,20 +1689,20 @@ def _extract_phase2_frames_for_api(video_path: str, frames_dir: str, max_frames:
     ) if events else []
 
     # Base pass — 1 frame every 4s for overall context.
-    subprocess.run(
+    run_media(
         ['ffmpeg', '-y', '-hide_banner', '-loglevel', 'error', '-i', video_path,
          '-vf', f'fps=0.25,{_drawtext()}', '-q:v', '4',
          os.path.join(frames_dir, 'base_%04d.jpg')],
-        capture_output=True, text=True, timeout=600,
+        text=True, timeout=600,
     )
     # Combat passes — 2fps inside each confirmed window (pts offset keeps ts real).
     for i, (zs, ze) in enumerate(zones, 1):
-        subprocess.run(
+        run_media(
             ['ffmpeg', '-y', '-hide_banner', '-loglevel', 'error',
              '-ss', str(zs), '-t', str(max(1, ze - zs)), '-i', video_path,
              '-vf', f'fps=2,{_drawtext(zs)}', '-q:v', '3',
              os.path.join(frames_dir, f'zone{i:02d}_%03d.jpg')],
-            capture_output=True, text=True, timeout=300,
+            text=True, timeout=300,
         )
 
     zone_frames = sorted(glob_mod.glob(os.path.join(frames_dir, 'zone*.jpg')))[:max_frames]
@@ -1646,6 +1743,7 @@ def _analyze_phase2_with_api(video_path: str, run_id: int | None = None) -> dict
         if events_context:
             prompt_text += f"\n{events_context}"
 
+        checkpoint()
         result = ai_client.run_api_prompt(
             prompt_text,
             images=frames,
@@ -1674,6 +1772,7 @@ def analyze_video_phase2(video_path: str, run_id: int | None = None) -> dict:
                 raise
 
     if settings.anthropic_api_key:
+        checkpoint()
         return _analyze_phase2_with_api(video_path, run_id=run_id)
 
     raise RuntimeError("No Claude auth available for Phase 2")
@@ -1682,11 +1781,13 @@ def analyze_video_phase2(video_path: str, run_id: int | None = None) -> dict:
 
 # -- Clip cutting -----------------------------------------------------------
 
-def _generate_sprite_sheet(video_path: str, duration: float) -> bool:
+def _generate_sprite_sheet(video_path: str, duration: float, *, prepared=None, clip_poster=None,
+                           clip_source=None, clip_start=0.0) -> bool:
     """Generate a sprite sheet (thumbnail grid) for hover scrub preview."""
-    import math
-    sprite_path = video_path.replace(".mp4", "_sprite.jpg")
-    meta_path = video_path.replace(".mp4", "_sprite.json")
+    base = Path(video_path)
+    sprite_path = base.with_name(base.stem + "_sprite.jpg")
+    meta_path = sprite_path.with_suffix(".json")
+    temporary_meta = meta_path.with_name(f".runlog-{uuid.uuid4().hex}.json")
     try:
         # Frame count: 3 frames per second of clip, minimum 30, cap at 300
         total_frames = min(300, max(30, int(duration * 3)))
@@ -1694,47 +1795,114 @@ def _generate_sprite_sheet(video_path: str, duration: float) -> bool:
         cols = min(10, total_frames)
         rows = math.ceil(total_frames / cols)
 
-        # Timeout scales with duration: at least 30s, up to 10min for long recordings
-        timeout = max(30, min(600, int(duration * 1.2)))
+        # The portable fallback scans the entire recording on one CPU thread.
+        # Keep the same short-clip budget, with the ceiling used for long media jobs.
+        timeout = max(30, min(21600, int(duration * 1.2)))
 
-        result = subprocess.run(
-            ['ffmpeg', '-y', '-hide_banner', '-loglevel', 'warning',
-             '-i', video_path,
-             '-vf', f'fps={fps},scale=384:-1,tile={cols}x{rows}',
-             '-q:v', '5', '-frames:v', '1',
-             sprite_path],
-            capture_output=True, text=True, timeout=timeout,
-        )
-        if result.returncode == 0 and os.path.exists(sprite_path) and os.path.getsize(sprite_path) > 5000:
-            size_kb = os.path.getsize(sprite_path) / 1024
-            print(f"[processor] Sprite sheet: {os.path.basename(sprite_path)} ({total_frames} frames, {cols}x{rows}, {size_kb:.0f}KB)")
-            # Write sprite metadata sidecar so /clips endpoint doesn't need ffprobe
+        if clip_source is not None and clip_poster is not None:
+            from .review_samples import current_review_samples
+            owner = current_review_samples()
             try:
-                with open(meta_path, "w") as mf:
-                    json.dump({"cols": cols, "rows": rows, "frames": total_frames}, mf)
-            except Exception:
-                pass
-            return True
-        else:
-            for failed_path in (sprite_path, meta_path):
-                if os.path.exists(failed_path):
-                    try:
-                        os.remove(failed_path)
-                    except Exception:
-                        pass
-            print(f"[processor] Sprite generation failed: {result.stderr[:200]}")
-    except Exception as e:
-        for failed_path in (sprite_path, meta_path):
-            if os.path.exists(failed_path):
+                if owner and owner.clip_samples.render(clip_source, video_path, clip_start, duration, sprite_path, clip_poster):
+                    temporary_meta.write_text(json.dumps({"cols": cols, "rows": rows, "frames": total_frames}), encoding="utf-8")
+                    temporary_meta.replace(meta_path)
+                    return True
+            except (OSError, ValueError, RuntimeError, KeyError, IndexError, ArithmeticError, subprocess.SubprocessError) as error:
+                print(f"[processor] Generating clip preview from its video: {error}")
+                clip_poster.unlink(missing_ok=True)
+        hardware = decode_options(video_path)
+        split_sheet = False
+        if hardware and total_frames == 300:
+            stream = next(iter(sampling_info(video_path).get("streams", ())), {})
+            width, height = stream.get("width", 0), stream.get("height", 0)
+            if 0 < height <= width:
+                # The largest landscape intermediate is 300 square 384px YUV420 frames.
                 try:
-                    os.remove(failed_path)
-                except Exception:
+                    split_sheet = shutil.disk_usage(base.parent).free >= 65 * 1024**2
+                except OSError:
                     pass
+        options = ['ffmpeg', '-y', '-hide_banner', '-loglevel', 'warning',
+                   '-threads', '1', '-filter_threads', '1']
+        tile = f'tile={cols}x{rows}'
+        jpeg = ['-q:v', '5', '-frames:v', '1', '-threads', '1']
+        if total_frames == 300:
+            from .api.settings_api import get_config_value
+            if get_config_value("resource_mode") == "low":
+                # Standard Huffman tables encode the same coefficients without
+                # buffering every block of the full grid for frequency analysis.
+                jpeg.extend(['-huffman', 'default'])
+        modes = decode_modes(hardware)
+        if prepared and prepared.matches(video_path, duration):
+            try:
+                if prepared.jpeg_size:
+                    prepared.publish_jpeg(sprite_path)
+                else:
+                    write_media([*options, "-f", "yuv4mpegpipe", "-i", "pipe:0", "-vf", tile, *jpeg],
+                                sprite_path, timeout=30, minimum_bytes=5001, input_file=prepared.file)
+                modes = ()
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                print(f"[processor] Retrying full preview from the recording: {error}")
+        for mode in modes:
+            sampling = f'fps={fps}'
+            filters = [mode.sample_filter(sampling) if mode else sampling]
+            source = [*options, *(mode.input_args if mode else ()), '-i', video_path, '-vf']
+            try:
+                if clip_poster is not None:
+                    # cut_clips maps one video stream. Both images use its presentation
+                    # clock; trim selects the first frame at or after the poster time.
+                    poster_time = max(0, min(4, duration - 1))
+                    poster = f'trim=start={poster_time},trim=end_frame=1'
+                    if mode:
+                        poster += ',hwdownload,format=nv12,format=yuv420p'
+                    grid = ','.join([*filters, 'scale=384:-1', tile])
+                    graph = f'[0:v:0]split[v][p];[v]{grid}[grid];[p]{poster},scale=384:-1[poster]'
+                    try:
+                        with clip_poster.open('w+b', buffering=0) as poster_file:
+                            write_media([*options, '-filter_complex_threads', '1',
+                                         *(mode.input_args if mode else ()), '-i', video_path,
+                                         '-filter_complex', graph, '-map', '[poster]', *jpeg,
+                                         '-c:v', 'mjpeg', '-f', 'image2pipe', 'pipe:1',
+                                         '-map', '[grid]', *jpeg], sprite_path, timeout=timeout,
+                                        minimum_bytes=5001, output_file=poster_file)
+                        break
+                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                        clip_poster.unlink(missing_ok=True)
+                        clip_poster = None
+                        if mode:
+                            raise
+                        # A combined-output failure can still leave a usable single-output path.
+                if mode and split_sheet:
+                    # Release the decoder before the full-grid JPEG encoder allocates its
+                    # buffers. Y4M keeps the scaled pixels, range and sample aspect ratio.
+                    # A match during assembly retries only the JPEG from completed samples.
+                    with TemporaryDirectory(prefix=".runlog-sprite-", dir=base.parent) as scratch:
+                        thumbnails = Path(scratch) / "samples.y4m"
+                        sample_filter = ','.join([*filters, 'scale=384:-1:out_range=full'])
+                        write_media([*source, sample_filter, '-frames:v', str(total_frames), '-threads', '1',
+                                     '-pix_fmt', 'yuv420p', '-fps_mode', 'passthrough', '-f', 'yuv4mpegpipe'],
+                                    thumbnails, timeout=timeout)
+                        write_media([*options, '-i', str(thumbnails), '-vf', tile, *jpeg],
+                                    sprite_path, timeout=30, minimum_bytes=5001)
+                else:
+                    combined = ','.join([*filters, 'scale=384:-1', tile])
+                    write_media([*source, combined, *jpeg], sprite_path, timeout=timeout, minimum_bytes=5001)
+                break
+            except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
+                if mode is None:
+                    raise
+                print(f"[processor] Retrying {base.name} sprite after a hardware decode error ({error})")
+        temporary_meta.write_text(json.dumps({"cols": cols, "rows": rows, "frames": total_frames}), encoding="utf-8")
+        temporary_meta.replace(meta_path)
+        return True
+    except Exception as e:
         print(f"[processor] Sprite error: {e}")
-    return False
+        return False
+    finally:
+        temporary_meta.unlink(missing_ok=True)
 
 
-def cut_clips(source_path: str, clips_dir: str, highlights: list[dict], run_timestamp: str | None = None) -> list[str]:
+def cut_clips(source_path: str, clips_dir: str, highlights: list[dict], run_timestamp: str | None = None,
+              *, video_start_seconds: float = 0.0) -> list[str]:
     """Cut highlight clips from the original recording using stream copy.
 
     No re-encoding — instant cuts from the H.264 source at native resolution (4K).
@@ -1742,22 +1910,38 @@ def cut_clips(source_path: str, clips_dir: str, highlights: list[dict], run_time
     Returns list of clip file paths.
     """
     tag = run_timestamp or datetime.now().strftime('%Y%m%d_%H%M%S')
+    if not re.fullmatch(r"[\w .-]+", tag):
+        raise ValueError("Invalid run recording name")
 
     # Each run gets its own subfolder
     run_clips_dir = os.path.join(clips_dir, f"run_{tag}")
     os.makedirs(run_clips_dir, exist_ok=True)
     clip_paths = []
+    from .review_samples import current_review_samples
+    owner = current_review_samples()
+    if owner is not None:
+        owner.clip_samples.prime(source_path, highlights, video_start_seconds)
 
     for i, h in enumerate(highlights):
-        ts = h.get("timestamp_seconds", 0)
-        dur = min(h.get("duration_seconds", 12), 25)  # Hard cap at 25s
-        clip_type = h.get("type", "highlight")
+        checkpoint()
+        try:
+            clip_type = h.get("type", "highlight")
+            if not isinstance(clip_type, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", clip_type):
+                raise ValueError("invalid highlight type")
+            ts = float(h.get("timestamp_seconds", 0))
+            dur = float(h.get("duration_seconds", 12))
+            if not math.isfinite(ts) or ts < 0 or not math.isfinite(dur) or dur <= 0:
+                raise ValueError("invalid highlight time")
+            dur = min(dur, 25)
+        except (AttributeError, TypeError, ValueError, OverflowError) as error:
+            print(f"[processor] Invalid highlight {i + 1}: {error}")
+            continue
 
         # Encounter clips (pvp_kill, death, close_call, combat) timestamp the encounter start
         # — no lead-up needed. Moment clips (extraction, loot, funny) get 3s lead-up.
         encounter_types = {"pvp_kill", "death", "revive", "close_call", "combat"}
         lead_up = 0 if clip_type in encounter_types else 3
-        start = max(0, ts - lead_up)
+        start = max(video_start_seconds, ts - lead_up)
 
         filename = f"clip_{tag}_{clip_type}_{i+1}.mp4"
         clip_path = os.path.join(run_clips_dir, filename)
@@ -1769,41 +1953,45 @@ def cut_clips(source_path: str, clips_dir: str, highlights: list[dict], run_time
             '-ss', str(start),
             '-i', source_path,
             '-t', str(dur),
-            '-c:v', 'copy',
-            '-c:a', 'copy',
-            '-movflags', '+faststart',
-            clip_path,
+            '-map', '0:v:0', '-map', '0:a:0?', '-c', 'copy',
+            '-abort_on', 'empty_output', '-movflags', '+faststart',
         ]
 
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-            if result.returncode != 0:
-                print(f"[processor] Clip encode failed: {result.stderr[:200]}")
-                continue
-            if os.path.exists(clip_path) and os.path.getsize(clip_path) > 0:
-                size_mb = os.path.getsize(clip_path) / (1024 * 1024)
-                clip_paths.append(clip_path)
-                print(f"[processor] Clip saved: {filename} ({clip_type} @ {ts}s, {size_mb:.1f}MB)")
-
-                # Generate thumbnail at the action point (3s into clip = where the tagged moment is)
-                thumb_path = clip_path.replace(".mp4", "_thumb.jpg")
-                try:
-                    subprocess.run(
-                        ['ffmpeg', '-y', '-hide_banner', '-loglevel', 'error',
-                         '-ss', str(min(4, dur - 1)), '-i', clip_path,
-                         '-vframes', '1', '-vf', 'scale=384:-1',
-                         '-q:v', '5', thumb_path],
-                        capture_output=True, timeout=10,
-                    )
-                except Exception as e:
-                    print(f"[video_processor] Thumbnail generation failed for clip: {e}")
-
-                # Generate sprite sheet for hover scrub
-                _generate_sprite_sheet(clip_path, dur)
-            else:
-                print(f"[processor] Clip failed (empty): {filename}")
+            write_media(cmd, clip_path, timeout=120)
         except Exception as e:
             print(f"[processor] Clip error: {e}")
+            continue
+        clip_paths.append(clip_path)
+        print(f"[processor] Clip saved: {filename} ({clip_type} @ {ts}s)")
+
+        thumb_path = Path(clip_path).with_name(Path(clip_path).stem + "_thumb.jpg")
+        private_poster = thumb_path.with_name(f".runlog-{uuid.uuid4().hex}.jpg")
+        try:
+            sheet_ready = _generate_sprite_sheet(clip_path, dur, clip_poster=private_poster,
+                                                clip_source=source_path, clip_start=start)
+            if sheet_ready and private_poster.is_file() and private_poster.stat().st_size:
+                private_poster.replace(thumb_path)
+            else:
+                # A stream-copy cut near EOF can be shorter than the requested
+                # highlight. In that case its first visible frame is a usable poster.
+                poster_time = max(0, min(4, dur - 1))
+                for seek in dict.fromkeys((poster_time, 0)):
+                    try:
+                        write_media(
+                            ['ffmpeg', '-y', '-hide_banner', '-loglevel', 'error',
+                             '-threads', '1', '-filter_threads', '1', '-ss', str(seek), '-i', clip_path,
+                             '-frames:v', '1', '-vf', 'scale=384:-1', '-q:v', '5', '-threads', '1'],
+                            thumb_path, timeout=10,
+                        )
+                        break
+                    except (ValueError, RuntimeError):
+                        if seek == 0:
+                            raise
+        except Exception as e:
+            print(f"[video_processor] Thumbnail generation failed for clip: {e}")
+        finally:
+            private_poster.unlink(missing_ok=True)
 
     return clip_paths
 
@@ -1816,7 +2004,8 @@ def _get_finisher_damage(analysis: dict) -> int | None:
     if contributors and isinstance(contributors, list):
         for c in contributors:
             if c.get("finished"):
-                return c.get("damage")
+                damage = c.get("damage")
+                return int(damage) if type(damage) in (int, float) and damage == int(damage) else None
     return analysis.get("killed_by_damage")
 
 
@@ -1839,26 +2028,74 @@ def _build_notes(analysis: dict) -> str | None:
     return " | ".join(parts) if parts else None
 
 
-def save_run_to_db(analysis: dict, run_date: datetime | None = None) -> int | None:
-    """Insert the analyzed run into the database. Returns the run ID.
+def save_run_to_db(analysis: dict, run_date: datetime | None = None,
+                   capture_source: str | None = None, existing_run_id: int | None = None) -> int | None:
+    checkpoint()
+    with _save_run_lock:
+        return _save_run_to_db_locked(analysis, run_date, capture_source, existing_run_id)
 
-    Also creates a spawn point if coordinates were extracted from the
-    deployment loading screen, and matches the shell (runner) by name.
-    """
+
+def _save_run_to_db_locked(analysis: dict, run_date: datetime | None = None,
+                           capture_source: str | None = None, existing_run_id: int | None = None) -> int | None:
+    """Save accepted evidence and its associations in one transaction."""
     from .database import SessionLocal
     from .models import Run, SpawnPoint, Runner
 
     try:
+        analysis = _validate_phase1(analysis, origin="local")
         db = SessionLocal()
+        from .run_evidence import apply_analysis_to_run
+        capture_source = os.path.abspath(capture_source) if capture_source else None
+        if existing_run_id is not None:
+            run = db.get(Run, existing_run_id)
+            if run is None:
+                raise ValueError("Run no longer exists")
+        else:
+            run = db.query(Run).filter(Run.capture_source == capture_source).first() if capture_source else None
+            if run is None and capture_source:
+                run = db.query(Run).filter(Run.recording_path == capture_source).first()
 
-        # Create or match spawn point from loading screen coordinates.
+        if run is None:
+            # Obtain the session before starting this transaction's writes.
+            session_id = analysis.get("_session_id")
+            if session_id is None:
+                from .main import get_or_create_session
+                session_id = get_or_create_session()
+            run = Run(capture_source=capture_source, date=run_date or datetime.now(timezone.utc),
+                      session_id=session_id)
+            db.add(run)
+        elif run.capture_source is None:
+            run.capture_source = capture_source
+
+        accepted = dict(analysis)
+        if "starting_loadout_value" not in accepted and "loadout_value" in accepted:
+            accepted["starting_loadout_value"] = accepted["loadout_value"]
+        if "squad_size" not in accepted and "crew_size" in accepted:
+            accepted["squad_size"] = {"Solo": 1, "Duo": 2, "Trio": 3}.get(accepted["crew_size"])
+        if "killed_by_damage" not in accepted and "damage_contributors" in accepted:
+            accepted["killed_by_damage"] = _get_finisher_damage(accepted)
+        notes = _build_notes(accepted)
+        if notes is not None:
+            accepted.setdefault("notes", notes)
+        overrides = run.field_overrides or {}
+        if "shell_name" in analysis:
+            shell_name = analysis.get("shell_name")
+            runner = Runner.for_shell(db, shell_name, create="runner_id" not in overrides) if shell_name else None
+            accepted["runner_id"] = runner.id if runner else None
+        apply_analysis_to_run(run, accepted)
+
+        # Coordinates describe the extracted map, never a different human-corrected map.
         COORD_THRESHOLD = 10.0
-        spawn_point_id = None
         coords = analysis.get("spawn_coordinates")
-        if coords and isinstance(coords, list) and len(coords) == 2:
+        if "spawn_point_id" in overrides:
+            spawn = db.get(SpawnPoint, run.spawn_point_id) if run.spawn_point_id else None
+            if spawn and (not run.map_name or spawn.map_name.casefold() != run.map_name.casefold()):
+                run.spawn_point_id = None
+        elif coords is not None and run.map_name and analysis.get("map_name") == run.map_name:
             coord_x, coord_y = float(coords[0]), float(coords[1])
 
             all_spawns = db.query(SpawnPoint).filter(
+                SpawnPoint.map_name == run.map_name,
                 SpawnPoint.game_coord_x.isnot(None),
                 SpawnPoint.game_coord_y.isnot(None),
             ).all()
@@ -1872,17 +2109,7 @@ def save_run_to_db(analysis: dict, run_date: datetime | None = None) -> int | No
                     best_match = sp
 
             if best_match and best_dist < COORD_THRESHOLD:
-                spawn_point_id = best_match.id
-                n = len(best_match.runs) + 1
-                best_match.game_coord_x = best_match.game_coord_x + (coord_x - best_match.game_coord_x) / n
-                best_match.game_coord_y = best_match.game_coord_y + (coord_y - best_match.game_coord_y) / n
-                db.commit()
-                try:
-                    from .api.spawns import invalidate_heatmap_cache
-                    invalidate_heatmap_cache()
-                except Exception:
-                    pass
-                print(f"[processor] Matched spawn #{spawn_point_id} '{best_match.spawn_location}' (dist={best_dist:.1f}, avg updated)")
+                run.spawn_point_id = best_match.id
             else:
                 # Count existing uncharted spawns to offset the staging position
                 uncharted_count = db.query(SpawnPoint).filter(
@@ -1900,7 +2127,7 @@ def save_run_to_db(analysis: dict, run_date: datetime | None = None) -> int | No
                 spawn_name = f"VCTR//{cx_short}:{cy_short}"
 
                 spawn = SpawnPoint(
-                    map_name=analysis.get("map_name") or "Unknown",
+                    map_name=run.map_name,
                     spawn_location=spawn_name,
                     game_coord_x=coord_x,
                     game_coord_y=coord_y,
@@ -1908,77 +2135,16 @@ def save_run_to_db(analysis: dict, run_date: datetime | None = None) -> int | No
                     y=staging_y,
                 )
                 db.add(spawn)
-                db.commit()
-                db.refresh(spawn)
-                spawn_point_id = spawn.id
-                try:
-                    from .api.spawns import invalidate_heatmap_cache
-                    invalidate_heatmap_cache()
-                except Exception:
-                    pass
-                print(f"[processor] New spawn #{spawn_point_id} {spawn_name} at staging ({staging_x}, {staging_y})")
+                db.flush()
+                run.spawn_point_id = spawn.id
+        elif run.spawn_point_id:
+            spawn = db.get(SpawnPoint, run.spawn_point_id)
+            if spawn is None or not run.map_name or spawn.map_name.casefold() != run.map_name.casefold():
+                run.spawn_point_id = None
 
-        # Match shell (runner) by name from lobby screen
-        runner_id = None
-        shell_name = analysis.get("shell_name")
-        if shell_name:
-            runner = db.query(Runner).filter(
-                Runner.name.ilike(shell_name)
-            ).first()
-            if runner:
-                runner_id = runner.id
-                print(f"[processor] Matched shell: {runner.name} (#{runner.id})")
-            else:
-                runner = Runner(name=shell_name)
-                db.add(runner)
-                db.commit()
-                db.refresh(runner)
-                runner_id = runner.id
-                print(f"[processor] New shell created: {shell_name} (#{runner.id})")
-
-        # Use session from analysis (injected from .session marker) or create new
-        _sid = analysis.get("_session_id")
-        if not _sid:
-            try:
-                from .main import get_or_create_session
-                _sid = get_or_create_session()
-            except ImportError:
-                _sid = None
-
-        run = Run(
-            map_name=analysis.get("map_name"),
-            map_variant=analysis.get("map_variant"),
-            date=run_date or datetime.now(timezone.utc),
-            session_id=_sid,
-            survived=analysis.get("survived"),
-            kills=analysis.get("kills"),
-            combatant_eliminations=analysis.get("combatant_eliminations"),
-            runner_eliminations=analysis.get("runner_eliminations"),
-            deaths=analysis.get("deaths"),
-            assists=analysis.get("assists"),
-            crew_revives=analysis.get("crew_revives"),
-            duration_seconds=analysis.get("duration_seconds"),
-            loot_value_total=analysis.get("loot_value_total"),
-            primary_weapon=analysis.get("primary_weapon"),
-            secondary_weapon=analysis.get("secondary_weapon"),
-            killed_by=analysis.get("killed_by"),
-            killed_by_damage=_get_finisher_damage(analysis),
-            killed_by_weapon=analysis.get("killed_by_weapon"),
-            damage_contributors=analysis.get("damage_contributors"),
-            starting_loadout_value=analysis.get("starting_loadout_value") or analysis.get("loadout_value"),
-            player_level=analysis.get("player_level"),
-            vault_value=analysis.get("vault_value"),
-            player_gamertag=analysis.get("player_gamertag"),
-            squad_members=analysis.get("squad_members"),
-            squad_size={"Solo": 1, "Duo": 2, "Trio": 3}.get(analysis.get("crew_size")) or analysis.get("squad_size"),
-            spawn_point_id=spawn_point_id,
-            runner_id=runner_id,
-            grade=analysis.get("grade"),
-            summary=analysis.get("summary"),
-            notes=_build_notes(analysis),
-            is_ranked=analysis.get("is_ranked", False),
-        )
-        db.add(run)
+        # Validated partial recordings are generated by the owned capture manifest helper.
+        if analysis.get("_partial_recording_path"):
+            run.recording_path = analysis["_partial_recording_path"]
         db.commit()
         db.refresh(run)
         run_id = run.id
@@ -1992,38 +2158,50 @@ def save_run_to_db(analysis: dict, run_date: datetime | None = None) -> int | No
         return run_id
     except Exception as e:
         print(f"[processor] DB error: {e}")
-        db.close()
+        if 'db' in locals():
+            db.rollback()
         return None
+    finally:
+        if 'db' in locals():
+            db.close()
 
 
-def update_run_phase2(run_id: int, phase2_data: dict) -> bool:
-    """Update an existing run with Phase 2 narrative data.
+class _Phase2EvidenceChanged(Exception):
+    """The generated report no longer describes the accepted scorecard."""
 
-    Only writes grade, summary -- NEVER overwrites Phase 1 stats.
-    """
+
+def update_run_phase2(run_id: int, phase2_data: dict, *, expected_fingerprint=None,
+                      publish_clips=None, complete=True) -> bool:
+    """Publish verified media and narrative against one current stats snapshot."""
     from .database import SessionLocal
     from .models import Run
 
     try:
-        db = SessionLocal()
-        run = db.query(Run).filter(Run.id == run_id).first()
-        if not run:
-            print(f"[processor-p2] Run #{run_id} not found for Phase 2 update")
-            db.close()
-            return False
-
-        if phase2_data.get("grade"):
-            run.grade = phase2_data["grade"]
-        if phase2_data.get("summary"):
-            run.summary = phase2_data["summary"]
-
-        db.commit()
-        db.close()
-        print(f"[processor-p2] Run #{run_id} updated with Phase 2 (grade={phase2_data.get('grade')})")
+        with SessionLocal.begin() as db:
+            # All encoding and gameplay waits happen before this transaction.
+            # Serialize only the final check, file renames, and report write.
+            if db.get_bind().dialect.name == "sqlite":
+                db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            run = db.get(Run, run_id, with_for_update=True)
+            if run is None:
+                return False
+            if expected_fingerprint and _phase2_stats_fingerprint(run) != expected_fingerprint:
+                raise _Phase2EvidenceChanged()
+            if publish_clips is not None:
+                publish_clips()
+            if complete:
+                overrides = run.field_overrides or {}
+                if phase2_data.get("grade") and "grade" not in overrides:
+                    run.grade = phase2_data["grade"]
+                if phase2_data.get("summary") and "summary" not in overrides:
+                    run.summary = phase2_data["summary"]
+                if expected_fingerprint:
+                    run.viewed = False
         return True
+    except _Phase2EvidenceChanged:
+        raise
     except Exception as e:
         print(f"[processor-p2] DB update error: {e}")
-        db.close()
         return False
 
 
@@ -2055,6 +2233,110 @@ def _save_metrics(metrics: dict):
 
 
 # -- Main pipelines --------------------------------------------------------
+
+def _capture_manifest_evidence(analysis: dict, metadata: dict, source) -> None:
+    """Retain recorder warnings and link only a valid video owned by this capture."""
+    from pathlib import Path
+    import math
+    from .config import _DATA_DIR, _STORAGE_DIR
+    from .api.settings_api import get_config_value
+
+    warning = metadata.get("capture_warning")
+    if isinstance(warning, str) and warning.strip():
+        analysis.setdefault("field_evidence", {})["capture_warning"] = {
+            "value": warning[:2000], "status": "observed", "severity": "warning", "confidence": None,
+            "method": "recorder", "source_manifest": str(source),
+        }
+    partial = metadata.get("partial_recording")
+    if not isinstance(partial, str) or not partial or Path(partial).name != partial:
+        return
+    folder = Path(source).resolve().parent
+    path = (folder / partial).resolve()
+    roots = [Path(_DATA_DIR).resolve(), Path(_STORAGE_DIR).resolve()]
+    custom = get_config_value("storage_path")
+    if custom:
+        roots.append(Path(custom).resolve())
+    if (path.parent != folder or path.suffix.casefold() != ".mp4" or not path.is_file()
+            or not any(folder.is_relative_to(root) for root in roots)):
+        return
+    duration = _get_video_duration(str(path)) if path.stat().st_size > 0 else None
+    if duration is not None and math.isfinite(duration) and duration > 0 and _get_video_resolution(str(path)):
+        analysis["_partial_recording_path"] = str(path)
+        analysis.setdefault("field_evidence", {})["recording_path"] = {
+            "value": str(path), "status": "partial", "confidence": None,
+            "method": "recorder", "source_manifest": str(source),
+        }
+
+
+def process_saved_evidence(capture_source: str, run_id: int, on_phase=None) -> dict:
+    """Re-read existing screenshots using current rules and retain human corrections."""
+    if on_phase:
+        on_phase("analyzing_stats")
+    from pathlib import Path
+    from .alpha.hybrid_router import HybridRouter
+    from .api.settings_api import get_config_value
+    from .database import SessionLocal
+    from .models import Run
+
+    with SessionLocal() as db:
+        run = db.get(Run, run_id)
+        if run is None:
+            raise ValueError("Run no longer exists")
+        run_date, capture_mode, session_id = run.date, run.capture_mode, run.session_id
+    router = HybridRouter(mode=get_config_value("processor_mode") or "alpha", allow_heavy_ocr=False)
+    analysis = _validate_phase1(router.process_run(Path(capture_source).parent / "screenshots", video_path=None), origin="local")
+    analysis.update(capture_mode=capture_mode, _session_id=session_id)
+    if capture_mode == "stats" and Path(capture_source).is_file():
+        metadata = json.loads(Path(capture_source).read_text(encoding="utf-8"))
+        _capture_manifest_evidence(analysis, metadata, Path(capture_source).resolve())
+    if on_phase:
+        on_phase("saving")
+    saved_id = save_run_to_db(analysis, run_date=run_date, capture_source=capture_source, existing_run_id=run_id)
+    if saved_id is None:
+        raise RuntimeError("Could not save reprocessed evidence")
+    return {"status": "success", "run_id": saved_id, "analysis": analysis, "clips": []}
+
+
+def process_stats_capture(manifest_path: str, on_phase=None) -> dict:
+    """Extract screenshot evidence without starting a video decoder."""
+    if on_phase:
+        on_phase("analyzing_stats")
+    from pathlib import Path
+    from .alpha.hybrid_router import HybridRouter
+    from .api.settings_api import get_config_value
+    from .game_profiles import get_game_profile
+
+    source = Path(manifest_path).resolve()
+    metadata = json.loads(source.read_text(encoding="utf-8"))
+    profile = get_game_profile(metadata.get("game_id", "marathon"))
+    if metadata.get("state") != "complete":
+        raise ValueError("Screenshot capture has not finished")
+    mode = get_config_value("processor_mode") or "alpha"
+    analysis = _validate_phase1(HybridRouter(mode=mode, allow_heavy_ocr=False).process_run(
+        source.parent / "screenshots", video_path=None), origin="local")
+    analysis.update({
+        "game_id": profile["id"],
+        "capture_mode": "stats",
+        "_session_id": metadata.get("session_id"),
+    })
+    analysis.setdefault("profile_version", get_game_profile()["version"])
+    screenshots_metadata = source.parent / "screenshots" / "metadata.json"
+    if screenshots_metadata.is_file():
+        captured = json.loads(screenshots_metadata.read_text(encoding="utf-8"))
+        for field in ("map_name", "map_variant", "is_ranked", "squad_size", "crew_size"):
+            if captured.get(field) is not None and analysis.get(field) is None:
+                analysis[field] = captured[field]
+    if not analysis.get("map_name") and metadata.get("map_name"):
+        analysis["map_name"] = metadata["map_name"]
+    _capture_manifest_evidence(analysis, metadata, source)
+    if on_phase:
+        on_phase("saving")
+    started = datetime.fromisoformat(metadata["started_at"])
+    run_id = save_run_to_db(analysis, run_date=started, capture_source=str(source))
+    if run_id is None:
+        raise RuntimeError("Could not save screenshot capture")
+    return {"status": "success", "run_id": run_id, "analysis": analysis, "clips": []}
+
 
 def process_recording(recording_path: str, clips_dir: str, on_phase=None) -> dict:
     """Phase 1 pipeline: extract frames -> analyze stats -> save to DB.
@@ -2090,16 +2372,18 @@ def process_recording(recording_path: str, clips_dir: str, on_phase=None) -> dic
     }
 
     # Get video duration
+    checkpoint()
     video_duration = _get_video_duration(recording_path)
     if video_duration:
         metrics["video_duration_seconds"] = round(video_duration, 1)
 
     # Get resolution
+    checkpoint()
     try:
-        probe = subprocess.run(
+        probe = run_media(
             ['ffprobe', '-v', 'quiet', '-show_entries', 'stream=width,height',
              '-of', 'csv=p=0', recording_path],
-            capture_output=True, text=True, timeout=10,
+            text=True, timeout=10,
         )
         wh = probe.stdout.strip().split(',')
         if len(wh) >= 2:
@@ -2129,7 +2413,7 @@ def process_recording(recording_path: str, clips_dir: str, on_phase=None) -> dic
     has_deploy = os.path.exists(deploy_jpg) or any(
         os.path.exists(os.path.join(run_screenshots, f"deploy_{i}.jpg")) for i in range(1, 4)
     )
-    has_screenshots = has_deploy or has_readyup
+    has_screenshots = has_deploy or has_readyup or bool(glob_mod.glob(os.path.join(run_screenshots, "stats*.jpg")))
 
     # Read run metadata (ranked flag, etc.)
     _run_metadata = {}
@@ -2167,9 +2451,11 @@ def process_recording(recording_path: str, clips_dir: str, on_phase=None) -> dic
                 pass
 
             phase("extracting_frames")
+            checkpoint()
             t0 = time.time()
 
-            skip_frame_extract = _processor_mode in ("alpha", "hybrid") and has_screenshots
+            _cloud_api = _processor_mode == "claude" and ai_client.prefer_api()
+            skip_frame_extract = has_screenshots and (_processor_mode in ("alpha", "hybrid") or _cloud_api)
 
             if skip_frame_extract:
                 os.makedirs(frames_dir, exist_ok=True)
@@ -2194,7 +2480,7 @@ def process_recording(recording_path: str, clips_dir: str, on_phase=None) -> dic
                         '-q:v', '2',
                         os.path.join(frames_dir, 'end_%04d.jpg'),
                     ]
-                    subprocess.run(end_cmd, capture_output=True, text=True, timeout=180)
+                    _extract_frame_batch(end_cmd, timeout=180)
                 metrics["frame_extraction_seconds"] = round(time.time() - t0, 1)
             else:
                 # FALLBACK: full frame extraction (no screenshots available)
@@ -2203,6 +2489,7 @@ def process_recording(recording_path: str, clips_dir: str, on_phase=None) -> dic
                 metrics["frame_extraction_seconds"] = round(time.time() - t0, 1)
 
             phase("analyzing_stats")
+            checkpoint()
             t0 = time.time()
 
             analysis = None
@@ -2216,20 +2503,24 @@ def process_recording(recording_path: str, clips_dir: str, on_phase=None) -> dic
                     _router = HybridRouter(mode=_processor_mode)
                     # process_run handles alpha-only, hybrid confidence gating,
                     # and Claude fallback for low-confidence fields internally
-                    analysis = _router.process_run(
+                    analysis = _validate_phase1(_router.process_run(
                         Path(os.path.dirname(deploy_jpg)), video_path=None
-                    )
+                    ), origin="local")
                     analysis.setdefault("loading_screen_found", has_deploy)
                     analysis.setdefault("stats_tab_found", analysis.get("stats_tab_found", False))
                     analysis.setdefault("loadout_tab_found", analysis.get("loadout_tab_found", False))
                     print(f"[processor] {_mode_label} routing: {analysis.get('_routing', 'alpha')}")
                 except Exception as e:
+                    if _processor_mode == "alpha":
+                        raise RuntimeError(f"Local processing failed: {e}") from e
                     print(f"[processor] Local Phase 1 failed ({e}), falling back to Claude")
                     _processor_mode = "claude"
                     analysis = None
 
             if _processor_mode == "claude" or analysis is None:
-                if has_screenshots and not _get_frame_paths(frames_dir):
+                checkpoint()
+                _cloud_api = ai_client.prefer_api()
+                if has_screenshots and not _cloud_api and not _get_frame_paths(frames_dir):
                     # Local mode failed or cloud mode was selected. Extract the
                     # end window now, instead of paying this cost for every
                     # successful Alpha P1 run.
@@ -2237,25 +2528,31 @@ def process_recording(recording_path: str, clips_dir: str, on_phase=None) -> dic
                     end_duration = video_duration - end_start
                     if end_duration > 0:
                         os.makedirs(frames_dir, exist_ok=True)
-                        subprocess.run(
+                        _extract_frame_batch(
                             ['ffmpeg', '-y', '-hide_banner', '-loglevel', 'warning',
                              '-ss', str(end_start), '-i', recording_path,
                              '-t', str(min(end_duration, 90)),
                              '-vf', 'fps=1', '-q:v', '2',
                              os.path.join(frames_dir, 'end_%04d.jpg')],
-                            capture_output=True, text=True, timeout=180,
+                            timeout=180,
                         )
-                if has_screenshots:
+                if _cloud_api:
+                    from pathlib import Path
+                    from .alpha.hybrid_router import HybridRouter
+                    analysis = _validate_phase1(HybridRouter(mode="claude", allow_heavy_ocr=False).process_run(
+                        Path(run_screenshots if has_screenshots else frames_dir), video_path=None
+                    ), origin="local")
+                elif has_screenshots:
                     # Claude: two-call analysis with screenshots
-                    analysis = _analyze_with_screenshots(
+                    analysis = _validate_phase1(_analyze_with_screenshots(
                         deploy_jpg, readyup_jpg, frames_dir
-                    )
+                    ))
                 else:
                     # Fallback: old frame-based analysis
-                    analysis = analyze_frames_phase1(frames_dir)
+                    analysis = _validate_phase1(analyze_frames_phase1(frames_dir))
 
                 # Retry with expanded windows if key screens not found (fallback only)
-                if not has_screenshots:
+                if not has_screenshots and not _cloud_api:
                     analysis = _maybe_expand_and_retry(
                         analysis, recording_path, frames_dir, video_duration
                     )
@@ -2331,8 +2628,12 @@ def process_recording(recording_path: str, clips_dir: str, on_phase=None) -> dic
 
     # -- Save to database --------------------------------------------------
     phase("saving")
-    run_id = save_run_to_db(analysis, run_date=run_date)
+    analysis.setdefault("capture_mode", "video")
+    run_id = save_run_to_db(analysis, run_date=run_date, capture_source=recording_path)
     result["run_id"] = run_id
+    if run_id is None:
+        phase("phase1_failed", detail="Could not save extracted run")
+        return result
 
     # Metrics
     metrics["total_seconds"] = round(time.time() - pipeline_start, 1)
@@ -2348,16 +2649,35 @@ def process_recording(recording_path: str, clips_dir: str, on_phase=None) -> dic
     return result
 
 
+def _publish_highlight_batch(staged_clips, destination: Path, rollback: ExitStack):
+    """Expose gallery assets only after their original scorecard is verified."""
+    if not staged_clips:
+        return
+    destination.mkdir(parents=True, exist_ok=True)
+    for path in staged_clips:
+        video = Path(path)
+        if not video.is_file():
+            raise FileNotFoundError(video)
+        assets = [video.with_name(video.stem + suffix)
+                  for suffix in ("_thumb.jpg", "_sprite.jpg", "_sprite.json")]
+        for asset in [*assets, video]:
+            public = destination / asset.name
+            if public.exists():
+                backup = asset.with_name(".previous-" + asset.name)
+                public.replace(backup)
+                rollback.callback(backup.replace, public)
+            elif asset.exists():
+                rollback.callback(public.unlink, missing_ok=True)
+            if asset.exists():
+                asset.replace(public)
+
+
 def process_recording_phase2(
     recording_path: str, clips_dir: str, run_id: int, on_phase=None
 ) -> dict:
-    """Phase 2 pipeline: narrative analysis -> update run -> cut clips.
-
-    Sends full video to Claude for narrative analysis, grade, and highlight
-    timestamps. Clips are cut using stream copy (no re-encoding).
-    Runs after Phase 1 completes. If it fails, the run keeps Phase 1 data.
-    """
+    """Analyze the completed recording and publish highlights against its accepted stats."""
     def phase(name, detail=None):
+        checkpoint()
         if on_phase:
             on_phase(name, detail=detail)
 
@@ -2369,10 +2689,41 @@ def process_recording_phase2(
     rec_basename = os.path.basename(recording_path).replace(".mp4", "").replace("run_", "")
     pipeline_start = time.time()
 
+    # All media mutations happen in P2 before timestamps are interpreted. The
+    # source remains the stable identity used by retries and completion markers.
+    canonical_path = os.path.abspath(recording_path)
+    phase("analyzing_gameplay", detail="Preparing recording and aligning game audio")
+    try:
+        recording_path = _prepare_recording_media(canonical_path)
+        checkpoint()
+        result["recording_path"] = recording_path
+        from .database import SessionLocal
+        from .models import Run
+        with SessionLocal() as db:
+            run_row = db.query(Run).filter(Run.id == run_id).first()
+            if run_row is None:
+                result["error"] = "Run no longer exists"
+                return result
+            stats_fingerprint = _phase2_stats_fingerprint(run_row)
+            p1_stats = {field: getattr(run_row, field) for field in (
+                "runner_eliminations", "combatant_eliminations", "survived", "kills",
+                "crew_revives", "duration_seconds", "loot_value_total", "map_name",
+            )}
+            if run_row.capture_source is None:
+                run_row.capture_source = canonical_path
+            run_row.recording_path = recording_path
+            db.commit()
+    except Exception as error:
+        from .recording_media import AudioFinalizationPending
+        result["status"] = "awaiting_audio" if isinstance(error, AudioFinalizationPending) else "error"
+        result["error"] = str(error)
+        return result
+
     # Analyze video for narrative
     phase("analyzing_gameplay")
     t0 = time.time()
     phase2_data = None
+    video_start_seconds = 0.0
 
     # Determine processor mode
     _processor_mode = "alpha"
@@ -2387,44 +2738,38 @@ def process_recording_phase2(
         print(f"[processor-p2] {_mode_label} MODE — using local highlight detection")
         try:
             from .alpha.processor import AlphaProcessor
+            checkpoint()
             _alpha = AlphaProcessor()
-            # Load Phase 1 stats from DB for grading
-            p1_stats = {}
-            try:
-                from .database import SessionLocal
-                from .models import Run
-                db = SessionLocal()
-                run_row = db.query(Run).filter(Run.id == run_id).first()
-                if run_row:
-                    p1_stats = {
-                        "runner_eliminations": run_row.runner_eliminations,
-                        "combatant_eliminations": run_row.combatant_eliminations,
-                        "survived": run_row.survived,
-                        "kills": run_row.kills,
-                        "crew_revives": run_row.crew_revives,
-                        "duration_seconds": run_row.duration_seconds,
-                        "loot_value_total": run_row.loot_value_total,
-                        "map_name": run_row.map_name,
-                    }
-                db.close()
-            except Exception as e:
-                print(f"[processor-p2] Failed to load Phase 1 stats: {e}")
-            sidecar_audio = _sidecar_audio_path(recording_path)
             phase2_data = _alpha.process_phase2(
                 p1_stats,
                 video_path=recording_path,
-                audio_path=sidecar_audio if os.path.exists(sidecar_audio) else None,
+                audio_path=None,
             )
+            if phase2_data.get("highlights"):
+                # Local HUD and audio events share a clock starting with the
+                # first video frame. FFmpeg input seeks and the player use the
+                # container clock, which can include audio before the video.
+                video_start_seconds = video_playback_start(recording_path)
+                if video_start_seconds:
+                    phase2_data = {**phase2_data, "highlights": [
+                        {**event, "timestamp_seconds": event["timestamp_seconds"] + video_start_seconds}
+                        for event in phase2_data["highlights"]
+                    ]}
             print(f"[processor-p2] {_mode_label} Phase 2 took {time.time() - t0:.0f}s, "
                   f"grade={phase2_data.get('grade')}, "
                   f"{len(phase2_data.get('highlights', []))} highlights")
         except Exception as e:
+            if _processor_mode == "alpha":
+                result["error"] = f"Local Phase 2 failed: {e}"
+                return result
             print(f"[processor-p2] Local Phase 2 failed ({e}), falling back to Claude")
             _processor_mode = "claude"
             phase2_data = None
 
     if _processor_mode == "claude" or phase2_data is None:
+        video_start_seconds = 0.0
         try:
+            checkpoint()
             phase2_data = analyze_video_phase2(recording_path, run_id=run_id)
             print(f"[processor-p2] Phase 2 analysis took {time.time() - t0:.0f}s, "
                   f"grade={phase2_data.get('grade')}")
@@ -2444,41 +2789,62 @@ def process_recording_phase2(
             result["status"] = "phase2_failed"
             return result
 
-    # Update run with narrative data (never overwrites stats)
-    update_run_phase2(run_id, phase2_data)
+    # A correction/re-read during analysis invalidates the report's assumptions.
+    # Retry against the new accepted stats instead of caching a stale narrative.
+    checkpoint()
+    with SessionLocal() as db:
+        run_row = db.get(Run, run_id)
+        if run_row is None:
+            result["error"] = "Run no longer exists"
+            return result
+        if _phase2_stats_fingerprint(run_row) != stats_fingerprint:
+            result.update(status="stats_changed", error="Stats changed during analysis; retrying with current evidence")
+            return result
 
-    # Step 3.5: mux sidecar audio into the full recording if available. This is
-    # deliberately here in Phase 2 so ffmpeg work stays out of match-time/P1.
-    _mux_sidecar_audio(recording_path)
-
-    # Step 4: Cut clips from original 4K
     phase("cutting_clips")
     highlights = phase2_data.get("highlights", [])
-    if highlights:
-        result["clips"] = cut_clips(
-            recording_path, clips_dir, highlights, run_timestamp=rec_basename
-        )
-        print(f"[processor-p2] Created {len(result['clips'])} clips")
-        # Invalidate clips cache so new clips show up immediately
+    destination = Path(clips_dir) / f"run_{rec_basename}"
+    with ExitStack() as workspace:
+        staged = []
+        if highlights:
+            Path(clips_dir).mkdir(parents=True, exist_ok=True)
+            staging = workspace.enter_context(TemporaryDirectory(prefix=".runlog-highlights-", dir=clips_dir))
+            staged = cut_clips(recording_path, staging, highlights, run_timestamp=rec_basename,
+                               video_start_seconds=video_start_seconds)
+
+        # A match can keep a cut parked long enough for the user to correct the
+        # scorecard. Recheck inside the write transaction before exposing media.
+        checkpoint()
+        complete = len(staged) == len(highlights)
+        with ExitStack() as rollback:
+            try:
+                saved = update_run_phase2(
+                    run_id, phase2_data, expected_fingerprint=stats_fingerprint, complete=complete,
+                    publish_clips=lambda: _publish_highlight_batch(staged, destination, rollback),
+                )
+            except _Phase2EvidenceChanged:
+                result.update(status="stats_changed", error="Stats changed while cutting highlights; retrying with current evidence")
+                return result
+            if not saved:
+                result["error"] = "Could not publish Phase 2 analysis"
+                return result
+            rollback.pop_all()
+        result["clips"] = [str(destination / Path(path).name) for path in staged]
+    if result["clips"]:
         try:
             from .api.capture_api import invalidate_clips_cache
             invalidate_clips_cache()
         except Exception:
             pass
+    if not complete:
+        result["error"] = f"Created {len(staged)} of {len(highlights)} highlight clips"
+        return result
 
-    # Re-mark as unviewed AFTER everything is done (grade, summary, clips all ready)
-    try:
-        from .database import SessionLocal
-        from .models import Run
-        db = SessionLocal()
-        run = db.query(Run).filter(Run.id == run_id).first()
-        if run:
-            run.viewed = False
-            db.commit()
-        db.close()
-    except Exception as e:
-        print(f"[video_processor] Failed to re-mark run #{run_id} as unviewed: {e}")
-
+    marker = canonical_path + ".p2done"
+    with open(marker + ".tmp", "w", encoding="utf-8") as stream:
+        json.dump({"run_id": run_id, "recording_path": recording_path, "stats_fingerprint": stats_fingerprint,
+                   "completed_at": datetime.now(timezone.utc).isoformat()}, stream)
+    os.replace(marker + ".tmp", marker)
     result["status"] = "success"
     print(f"[processor-p2] Phase 2 complete in {time.time() - pipeline_start:.0f}s")
     return result

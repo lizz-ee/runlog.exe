@@ -74,12 +74,12 @@ cd frontend && npm run dist
 
 ## First Launch & Setup
 
-runlog.exe is powered by Claude AI — authentication is the first thing you should set up. Without it, the app can record gameplay but can't extract stats, generate grades, write narratives, or cut highlight clips. In other words, it needs Claude to do its job.
+The default ALPHA processor reads captured screens locally using Windows OCR. Set your Marathon player tag in **SYS.CONFIG** to help it identify your column on multiplayer result screens. Choose **STATS ONLY** if you want screenshots and run statistics without gameplay video. Claude authentication is optional for local tracking.
 
 1. **Launch runlog.exe** — the app icon appears in your system tray.
 2. **Open the app** — click the tray icon or double-click to open the main window.
 3. **Navigate to SYS.CONFIG** — the settings page in the left sidebar.
-4. **Set up authentication** — choose one or both methods:
+4. For Claude-assisted processing or UPLINK chat, configure an API key or the Claude CLI.
 
 ### Option A: API Key
 
@@ -112,7 +112,7 @@ The **AI.PROVIDER** toggle on the left panel controls which method the app prefe
 
 The toggle automatically disables options that aren't available (e.g., can't select API KEY if no key is saved). If only one method is configured, it auto-selects.
 
-Once at least one auth method is set up, you're ready to go. Launch Marathon and play.
+Launch Marathon to begin tracking.
 
 ---
 
@@ -124,14 +124,12 @@ runlog.exe is fully automatic. Here's what happens during a typical session:
 2. **Launch Marathon** — runlog detects the Marathon window via Windows Graphics Capture.
 3. **Ready up** — when the READY UP screen appears, runlog saves a screenshot of your loadout.
 4. **Deploy** — when the deployment loading screen appears (map name visible), recording starts automatically.
-5. **Play your run** — runlog records the entire run in the background at 60fps, up to native 4K.
+5. **Play your run** — in video mode, RunLog records at the frame rate and resolution selected in SYS.CONFIG. Stats-only mode saves screenshots.
 6. **Run ends** — when RUN_COMPLETE appears, the endgame timestamp is logged. When you return to the lobby (PREPARE button visible), recording stops.
-7. **Processing begins** — the recording is queued for two-phase AI analysis:
-   - **Phase 1 (1–2 minutes):** Stats extracted — kills, deaths, loot, map, spawn, shell, loadout, squad. Your run appears in the app immediately.
-   - **Phase 2 (~10 minutes):** Full video analysis — letter grade (S through F), narrative summary, and auto-generated highlight clips.
+7. **Processing begins** — RunLog queues the capture. In low-resource mode, processing waits while Marathon is open.
+   - **Phase 1** reads available evidence for fields such as kills, loot, map and shell. Unresolved fields can be reviewed in RUN.LOG.
+   - **Phase 2** can prepare a debrief and highlight clips when gameplay footage is available. Processing time depends on the capture, the processor and the machine.
 8. **Dashboard updates** — TERMINAL, RUN.LOG, maps, and NEURAL.LINK all reflect the new data automatically.
-
-No manual data entry. No clicking "record." Just play.
 
 ---
 
@@ -227,15 +225,13 @@ Click any run to expand it. The expanded view shows:
 
 **Sidebar label:** NEURAL.LINK
 
-Two tabs analyzing your performance by character class and squad composition.
+This page shows your performance by shell and squad composition.
 
-### Shells Tab
+### Shells
 
-All 7 Marathon shells ranked by a weighted performance score:
+The live roster on November 18, 2026 includes Assassin, Destroyer, Recon, Rook, Sentinel, Thief, Triage and Vandal. The bundled profile also lists Bishop with its scheduled release on December 8, 2026. Both **NEURAL.LINK** and the **RUN.LOG** shell picker use the active detection profile. Historical shells remain visible in **NEURAL.LINK** when they have recorded runs. [Bungie's original roster](https://press.bungie.com/Explore-deep-buildcrafting-and-Runner-Shells-in-Marathons-latest-Devel) · [Sentinel release](https://press.bungie.com/Marathon-Season-2-is-live-now) · [Bishop announcement](https://www.bungie.net/7/en/News/Article/symbiosis_open_play_week_crew_up)
 
-- **Triage, Assassin, Recon, Vandal, Destroyer, Thief, Rook**
-
-Per-shell breakdown:
+Shells with recorded runs appear first, ranked by weighted performance score. Select a card to see the following measures.
 
 - Runs played
 - Survival rate
@@ -244,7 +240,9 @@ Per-shell breakdown:
 - Combat breakdown (PvE vs PvP kills)
 - Economy (loot trends)
 
-Use this to find which shell fits your playstyle — or which one you should stop using.
+An em dash means that none of the shell's runs supplied that measurement. Survival rate uses runs with a known outcome. K/D uses runs with both a runner elimination count and a death count.
+
+When RunLog captures a readable shell label, its local OCR can match it to the profile roster. To fill in a missing shell or correct a reading, expand the run in **RUN.LOG**, click **CHANGE SHELL**, and choose the name. Choose **UNCONFIRMED** to clear a mistaken reading when the shell is unknown. Saving the correction updates the shell shown in run history and the totals in **NEURAL.LINK**.
 
 ### Squad Tab (Runners)
 
@@ -382,7 +380,7 @@ QUEUED → FRAMES → STATS → GAMEPLAY → CLIPS
 
 1. **QUEUED** — recording saved, waiting for a worker
 2. **FRAMES** — extracting key frames from the video
-3. **STATS** — Phase 1 AI analysis (kills, deaths, loot, map, shell)
+3. **STATS** — Phase 1 reads available run statistics using the selected processor.
 4. **GAMEPLAY** — Phase 2 AI analysis (narrative, grade, highlight identification)
 5. **CLIPS** — cutting highlight clips from the original footage
 

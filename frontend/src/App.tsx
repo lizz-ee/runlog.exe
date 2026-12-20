@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useRef } from 'react'
 import { useStore } from './lib/store'
-import { getRecentRuns, getOverviewStats, getRunners, getLoadouts, getCaptureStatus, apiBase } from './lib/api'
+import { getRecentRuns, getOverviewStats, getRunners, getLoadouts, getCaptureStatus, getSettings, authenticatedMediaUrl } from './lib/api'
 import { onScreenshotParsed } from './lib/electron'
 import type { CaptureStatus } from './lib/types'
 import Sidebar from './components/Sidebar'
@@ -41,7 +41,18 @@ function markResumeToastShown() {
 }
 
 export default function App() {
-  const { view, setRuns, setStats, setRunners, setLoadouts, addToast, setPendingCapture, captureStatus, setCaptureStatus, setCaptureError, refreshData, refreshUnviewed } = useStore()
+  const view = useStore(s => s.view)
+  const lastRunId = useStore(s => s.captureStatus?.last_result?.run_id)
+  const phase1RunId = useStore(s => s.captureStatus?.processing_items?.find(item => item.status === 'phase1_done' && item.run_id)?.run_id)
+  const processingFiles = useStore(s => s.captureStatus?.processing_items?.map(item => item.file).join('\0') || '')
+  const resumedCount = useStore(s => s.captureStatus?.resumed_count || 0)
+  const resourceMode = useStore(s => s.resourceMode)
+  const { setRuns, setStats, setRunners, setLoadouts, addToast, setPendingCapture, setCaptureStatus, setCaptureError, refreshData, refreshUnviewed, setResourceMode } = useStore.getState()
+
+  useEffect(() => {
+    getSettings().then(settings => setResourceMode(settings.resource_mode || 'balanced'))
+      .catch(error => console.error('Failed to load resource settings:', error))
+  }, [])
 
   useEffect(() => {
     async function load() {
@@ -64,14 +75,14 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    onScreenshotParsed((event) => {
+    return onScreenshotParsed((event) => {
       setPendingCapture(event)
       if (event.type === 'run') {
         const d = event.data as Record<string, number | string | boolean | null>
-        const status = d.survived ? 'EXTRACTED' : 'KIA'
+        const status = d.survived === true ? 'EXTRACTED' : d.survived === false ? 'KIA' : 'UNCONFIRMED'
         const kills = (Number(d.combatant_eliminations) || 0) + (Number(d.runner_eliminations) || 0)
         addToast({
-          type: d.survived ? 'success' : 'error',
+          type: d.survived === true ? 'success' : d.survived === false ? 'error' : 'info',
           title: `RUN CAPTURED — ${status}`,
           body: `${kills} KILLS | $${d.loot_value_total || 0} LOOT | ${d.map_name || 'UNKNOWN'}${d.map_variant ? ` // ${d.map_variant}` : ''}`,
         })
@@ -89,70 +100,85 @@ export default function App() {
   // SSE for real-time capture status, with polling fallback
   useEffect(() => {
     let eventSource: EventSource | null = null
-    let fallbackInterval: ReturnType<typeof setInterval> | null = null
-    let reconcileInterval: ReturnType<typeof setInterval> | null = null
+    let interval: number | undefined
+    let intervalMs = 0
+    let request: AbortController | undefined
+    let revision = 0
+    let disposed = false
 
     function handleStatusUpdate(status: CaptureStatus) {
       setCaptureStatus(status)
       setCaptureError(null)
     }
 
-    function startPolling() {
-      if (fallbackInterval) return
-      fallbackInterval = setInterval(poll, 20000) // Slower fallback when SSE unavailable
-    }
-
     async function poll() {
+      if (request || disposed || document.hidden) return
+      const controller = new AbortController()
+      request = controller
+      const atStart = revision
       try {
-        const s = await getCaptureStatus()
-        handleStatusUpdate(s)
+        const s = await getCaptureStatus(controller.signal)
+        if (!controller.signal.aborted && revision === atStart) handleStatusUpdate(s)
       } catch {
-        setCaptureError('Capture engine not running')
+        if (!controller.signal.aborted && revision === atStart) setCaptureError('Capture engine not running')
+      } finally {
+        if (request === controller) request = undefined
       }
     }
 
+    function schedulePoll(refresh = false) {
+      if (disposed) return
+      if (document.hidden) {
+        window.clearInterval(interval)
+        intervalMs = 0
+        request?.abort()
+        request = undefined
+        return
+      }
+      if (refresh) void poll()
+      const period = eventSource && eventSource.readyState === EventSource.OPEN ? 5000 : 20000
+      if (intervalMs === period) return
+      window.clearInterval(interval)
+      intervalMs = period
+      interval = window.setInterval(poll, period)
+    }
+    const visibilityChanged = () => schedulePoll(true)
+
     // Try SSE first
     try {
-      eventSource = new EventSource(`${apiBase}/api/sse/events`)
+      eventSource = new EventSource(authenticatedMediaUrl('/api/sse/events'))
       eventSource.addEventListener('capture_status', (e) => {
         try {
           const status = JSON.parse((e as MessageEvent).data)
+          revision++
           handleStatusUpdate(status)
         } catch (err) {
           console.error('[SSE] Failed to parse capture_status:', err)
         }
       })
-      eventSource.onerror = () => {
-        // SSE failed or disconnected — close and fall back to polling
-        eventSource?.close()
-        eventSource = null
-        if (reconcileInterval) {
-          clearInterval(reconcileInterval)
-          reconcileInterval = null
-        }
-        startPolling()
-      }
+      eventSource.onopen = () => schedulePoll()
+      eventSource.onerror = () => schedulePoll()
     } catch {
-      startPolling()
+      eventSource = null
     }
 
-    // Initial poll to get immediate status (SSE only pushes on changes)
-    poll()
-    // Reconcile occasionally even with SSE connected. Frame readiness can
-    // change between the initial poll and the first event, and DETECT.EXE must
-    // never remain stuck on that stale INITIALIZING snapshot.
-    if (eventSource) reconcileInterval = setInterval(poll, 5000)
+    // The desktop HUD already tracks recording independently. A dashboard in
+    // the tray needs push events and one fresh snapshot when it becomes visible.
+    document.addEventListener('visibilitychange', visibilityChanged)
+    schedulePoll(true)
 
     return () => {
+      disposed = true
+      document.removeEventListener('visibilitychange', visibilityChanged)
       eventSource?.close()
-      if (fallbackInterval) clearInterval(fallbackInterval)
-      if (reconcileInterval) clearInterval(reconcileInterval)
+      request?.abort()
+      window.clearInterval(interval)
     }
   }, [])
 
   // Auto-refresh dashboard data when a new run is processed
   useEffect(() => {
-    const newRunId = captureStatus?.last_result?.run_id
+    const newRunId = lastRunId
     if (newRunId && newRunId !== getSeenRunId()) {
       setSeenRunId(newRunId)
       refreshData()
@@ -162,22 +188,19 @@ export default function App() {
         body: 'Run analyzed and saved',
       })
     }
-  }, [captureStatus?.last_result?.run_id])
+  }, [lastRunId])
 
   // Refresh dashboard when Phase 1 stats are ready
   useEffect(() => {
-    const items = captureStatus?.processing_items || []
-    const phase1Item = items.find(i => i.status === 'phase1_done' && i.run_id)
-    if (phase1Item?.run_id) {
+    if (phase1RunId) {
       refreshData()
     }
-  }, [captureStatus?.processing_items?.find(i => i.status === 'phase1_done')?.run_id])
+  }, [phase1RunId])
 
   // Notify when a run finishes processing (item vanishes from queue)
   const prevItemFiles = useRef<Set<string>>(new Set())
   useEffect(() => {
-    const currentItems = captureStatus?.processing_items || []
-    const currentFiles = new Set(currentItems.map(i => i.file))
+    const currentFiles = new Set(processingFiles ? processingFiles.split('\0') : [])
     const prevFiles = prevItemFiles.current
 
     // Check if any items from previous set are gone (completed/removed)
@@ -189,24 +212,24 @@ export default function App() {
       }
     }
     prevItemFiles.current = currentFiles
-  }, [captureStatus?.processing_items])
+  }, [processingFiles])
 
   // Show toast for auto-resumed recordings
   useEffect(() => {
-    if (captureStatus?.resumed_count && captureStatus.resumed_count > 0 && !wasResumeToastShown()) {
+    if (resumedCount > 0 && !wasResumeToastShown()) {
       markResumeToastShown()
       addToast({
         type: 'info',
         title: 'RESUMING PROCESSING',
-        body: `Found ${captureStatus.resumed_count} unprocessed recording${captureStatus.resumed_count > 1 ? 's' : ''} from last session`,
+        body: `Found ${resumedCount} unprocessed recording${resumedCount > 1 ? 's' : ''} from last session`,
       })
     }
-  }, [captureStatus?.resumed_count])
+  }, [resumedCount])
 
   const mapSelection = MAP_VIEW_TO_SELECTION[view]
 
   return (
-    <div className="flex flex-col h-screen bg-m-bg splash-bg">
+    <div className={`flex flex-col h-screen bg-m-bg splash-bg ${resourceMode === 'low' ? 'resource-low' : ''}`}>
       {/* Splash background elements */}
       {/* Corner deco — centered in the main area's bottom-right padding */}
       <div className="corner-bracket corner-br" />

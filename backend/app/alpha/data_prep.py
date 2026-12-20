@@ -20,6 +20,7 @@ Commands:
 """
 
 import json
+import hashlib
 import os
 import re
 import sqlite3
@@ -30,6 +31,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 from PIL import Image
+
+from ..game_profiles import get_game_profile
 
 # --- Paths ---
 APPDATA_DIR = Path(os.environ.get("APPDATA", "")) / "runlog" / "marathon" / "data"
@@ -133,32 +136,76 @@ def match_folder_to_run(folder_name: str, runs: list) -> dict | None:
     folder_ts = folder_name.replace("run_", "")
     target_date = folder_timestamp_to_db_date(folder_ts)
 
+    exact = []
     for run in runs:
         if not run["date"]:
             continue
         # Normalize DB date format (handles both space and T separator, with/without timezone)
         db_date = run["date"].replace("T", " ").split("+")[0].split(".")[0]
         if db_date == target_date:
-            return run
+            exact.append(run)
+    if exact:
+        return exact[0] if len(exact) == 1 else None
 
-    # Fuzzy match: within 60 seconds
+    # Fuzzy matching selects a unique nearest run within two minutes.
     try:
         target_dt = datetime.strptime(target_date, "%Y-%m-%d %H:%M:%S")
     except ValueError:
         return None
 
+    candidates = []
     for run in runs:
         if not run["date"]:
             continue
         db_date_str = run["date"].replace("T", " ").split("+")[0].split(".")[0]
         try:
             db_dt = datetime.strptime(db_date_str, "%Y-%m-%d %H:%M:%S")
-            if abs((db_dt - target_dt).total_seconds()) < 120:
-                return run
+            difference = abs((db_dt - target_dt).total_seconds())
+            if difference < 120:
+                candidates.append((difference, run))
         except ValueError:
             continue
 
+    candidates.sort(key=lambda item: item[0])
+    if candidates and (len(candidates) == 1 or candidates[0][0] < candidates[1][0]):
+        return candidates[0][1]
     return None
+
+
+def database_label_provenance(run_id) -> dict:
+    """Database values are curation drafts until their source image is reviewed."""
+    return {"kind": "database", "independent": False, "reviewer": "RunLog database export",
+            "reference": f"runs/{run_id}"}
+
+
+def write_label_draft(path: Path, data: dict) -> bool:
+    """Regenerate drafts while retaining annotations already independently reviewed."""
+    if path.is_file():
+        existing = json.loads(path.read_text(encoding="utf-8"))
+        if existing.get("provenance", {}).get("independent") is True:
+            return False
+        if any(sample.get("provenance", {}).get("independent") is True
+               for sample in existing.get("samples", [])):
+            return False
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    return True
+
+
+def write_shell_label_draft(shells_dir: Path, runs: list) -> None:
+    samples = []
+    for image in sorted(shells_dir.glob("*/*.jpg")):
+        run_match = re.search(r"run_\d{8}_\d{6}", image.name)
+        if not run_match:
+            continue
+        run = match_folder_to_run(run_match.group(), runs)
+        if run is None:
+            continue
+        samples.append({"image": image.relative_to(shells_dir).as_posix(),
+                        "run_id": run_match.group(), "patch_id": "unknown",
+                        "labels": {"shell_name": image.parent.name},
+                        "sha256": hashlib.sha256(image.read_bytes()).hexdigest(),
+                        "provenance": database_label_provenance(run["id"])})
+    write_label_draft(shells_dir / "labels.draft.json", {"schema_version": 1, "image_root": ".", "samples": samples})
 
 
 # =============================================================================
@@ -168,7 +215,10 @@ def match_folder_to_run(folder_name: str, runs: list) -> dict | None:
 def extract_shells(runs: list):
     """Extract and label shell crops from readyup screenshots."""
     shells_dir = TRAINING_DIR / "shells"
-    extracted = {s: 0 for s in ["assassin", "destroyer", "recon", "rook", "thief", "triage", "vandal"]}
+    shells_dir.mkdir(parents=True, exist_ok=True)
+    # Use roster names as single directory components, including for imported profiles.
+    extracted = {name.casefold(): 0 for name in get_game_profile()["shells"]
+                 if re.fullmatch(r"[\w][\w -]*", name) and not Path(name).is_reserved()}
 
     print("\n=== Extracting Shell Training Crops ===")
 
@@ -183,7 +233,9 @@ def extract_shells(runs: list):
         if not run or not run.get("shell_name"):
             continue
 
-        shell = run["shell_name"].lower()
+        shell = run["shell_name"].strip().casefold()
+        if shell not in extracted:
+            continue
         shell_dir = shells_dir / shell
         shell_dir.mkdir(parents=True, exist_ok=True)
 
@@ -204,6 +256,7 @@ def extract_shells(runs: list):
             if not dest.exists():
                 img = Image.open(face_crop)
                 img.save(str(dest), quality=95)
+                extracted[shell] += 1
 
         # Extract character region from readyup screenshots
         for ss_name in ["readyup.jpg", "readyup_1.jpg", "readyup_2.jpg", "readyup_3.jpg"]:
@@ -231,6 +284,8 @@ def extract_shells(runs: list):
     for shell, count in sorted(extracted.items()):
         print(f"    {shell}: {count}")
     print(f"  Total: {sum(extracted.values())}")
+
+    write_shell_label_draft(shells_dir, runs)
 
     return extracted
 
@@ -285,6 +340,10 @@ def extract_stats(runs: list):
             "player_level": run["player_level"],
             "vault_value": run["vault_value"],
             "grade": run["grade"],
+            "run_group": folder.name,
+            "patch_id": "unknown",
+            "annotation_scope": "run_level_database_snapshot",
+            "provenance": database_label_provenance(run["id"]),
         }
 
         run_stats_dir = stats_dir / folder.name
@@ -292,8 +351,7 @@ def extract_stats(runs: list):
 
         # Save ground truth
         gt_path = run_stats_dir / "ground_truth.json"
-        with open(gt_path, "w") as f:
-            json.dump(ground_truth, f, indent=2)
+        write_label_draft(gt_path, ground_truth)
 
         # Copy and crop stats screenshots
         for ss in stats_files:
@@ -675,6 +733,9 @@ def extract_coords(runs: list):
             ground_truth = {
                 "map_name": run["map_name"],
                 "spawn_point_id": spawn_id,
+                "run_group": folder.name,
+                "patch_id": "unknown",
+                "provenance": database_label_provenance(run["id"]),
             }
             if spawn:
                 ground_truth["game_x"] = spawn.get("game_x")
@@ -684,8 +745,7 @@ def extract_coords(runs: list):
                 ground_truth["location_name"] = spawn.get("name")
 
             gt_path = coords_dir / f"{dest_prefix}_truth.json"
-            with open(gt_path, "w") as f:
-                json.dump(ground_truth, f, indent=2)
+            write_label_draft(gt_path, ground_truth)
 
             pairs.append(dest_prefix)
             break  # One good deploy screenshot per run is enough

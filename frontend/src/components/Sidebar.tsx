@@ -1,8 +1,7 @@
-import { useEffect, useState } from 'react'
-import axios from 'axios'
-import { apiBase } from '../lib/api'
+import { useEffect, useState, useSyncExternalStore } from 'react'
+import { api } from '../lib/api'
 import { useStore } from '../lib/store'
-import type { View, SpawnHeatmap, SpawnHeatmapEntry } from '../lib/types'
+import type { View } from '../lib/types'
 
 interface NavItem {
   view: View
@@ -58,56 +57,52 @@ function UnviewedBadge() {
   )
 }
 
-// Map view names to actual map names in DB
+// Only the parent map gets a staging badge; the day/night views share its spawns.
 const VIEW_TO_MAP: Record<string, string> = {
   'map-perimeter': 'Perimeter',
   'map-dire-marsh': 'Dire Marsh',
-  'map-dire-marsh-day': 'Dire Marsh',
-  'map-dire-marsh-night': 'Dire Marsh',
   'map-outpost': 'Outpost',
   'map-cryo-archive': 'Cryo Archive',
 }
 
+function subscribeVisibility(onChange: () => void) {
+  document.addEventListener('visibilitychange', onChange)
+  return () => document.removeEventListener('visibilitychange', onChange)
+}
+
 export default function Sidebar() {
-  const { view, setView, stats, unviewedCount, refreshUnviewed, captureStatus } = useStore()
-  const isProcessing = (captureStatus?.processing_items || []).some(i => i.status !== 'done')
-  const isRecording = !!captureStatus?.recording
+  const view = useStore(state => state.view)
+  const stats = useStore(state => state.stats)
+  const unviewedCount = useStore(state => state.unviewedCount)
+  const { setView, refreshUnviewed } = useStore.getState()
+  const isProcessing = useStore(state => state.captureStatus?.processing_items?.some(item =>
+    !item.paused_for_gameplay && !['queued', 'phase1_done', 'done', 'complete', 'error'].includes(item.status)
+  ))
+  const isRecording = useStore(state => !!state.captureStatus?.recording)
+  const visible = useSyncExternalStore(subscribeVisibility, () => !document.hidden)
   const [stagingCounts, setStagingCounts] = useState<Record<string, number>>({})
 
   useEffect(() => {
-    refreshUnviewed()
-    if (isRecording) return  // Pause UI polls during active recording — game has focus
-    const interval = setInterval(() => { refreshUnviewed() }, 10000)
-    return () => clearInterval(interval)
-  }, [isRecording])
-
-  // Fetch staging counts per map
-  useEffect(() => {
+    if (!visible || isRecording) return
     const controller = new AbortController()
     async function fetchStaging() {
       try {
-        const { data } = await axios.get<SpawnHeatmap[]>(`${apiBase}/api/spawns/heatmap`, { signal: controller.signal })
-        const counts: Record<string, number> = {}
-        for (const map of data) {
-          const uncharted = map.locations.filter((l: SpawnHeatmapEntry) =>
-            l.location.startsWith('VCTR//') || l.location.startsWith('//VCTR.RDCT//')
-          ).length
-          if (uncharted > 0) {
-            // Convert map name to view name
-            const viewName = Object.entries(VIEW_TO_MAP).find(([, v]) => v === map.map)?.[0]
-            if (viewName) counts[viewName] = uncharted
-          }
-        }
-        setStagingCounts(counts)
+        const { data } = await api.get<Record<string, number>>('/spawns/staging-counts', { signal: controller.signal })
+        if (!controller.signal.aborted) setStagingCounts(data)
       } catch (e) {
         if (!controller.signal.aborted) console.error('[Sidebar] fetch staging counts failed:', e)
       }
     }
-    fetchStaging()
-    if (isRecording) return () => controller.abort()  // Pause during recording
-    const interval = setInterval(fetchStaging, 30000)
-    return () => { controller.abort(); clearInterval(interval) }
-  }, [isRecording])
+    void refreshUnviewed()
+    void fetchStaging()
+    const unviewedTimer = setInterval(refreshUnviewed, 10000)
+    const stagingTimer = setInterval(fetchStaging, 30000)
+    return () => {
+      controller.abort()
+      clearInterval(unviewedTimer)
+      clearInterval(stagingTimer)
+    }
+  }, [visible, isRecording, refreshUnviewed])
 
   return (
     <aside className="w-52 bg-m-black border-r border-1 border-m-border flex flex-col">
@@ -132,14 +127,14 @@ export default function Sidebar() {
           <div className="flex justify-between">
             <span className="label-tag text-m-text-muted">SURV%</span>
             <span className={`text-2xs font-mono ${
-              stats.survival_rate >= 50 ? 'text-m-green' : 'text-m-red'
-            }`}>{stats.survival_rate}%</span>
+              stats.known_outcomes ? (stats.survival_rate >= 50 ? 'text-m-green' : 'text-m-red') : 'text-m-text'
+            }`}>{stats.known_outcomes ? `${stats.survival_rate}%` : '—'}</span>
           </div>
           <div className="flex justify-between">
             <span className="label-tag text-m-text-muted">K/D</span>
             <span className={`text-2xs font-mono ${
-              stats.kd_ratio >= 1 ? 'text-m-green' : 'text-m-red'
-            }`}>{stats.kd_ratio.toFixed(2)}</span>
+              stats.known_kd_samples ? (stats.kd_ratio >= 1 ? 'text-m-green' : 'text-m-red') : 'text-m-text'
+            }`}>{stats.known_kd_samples ? stats.kd_ratio.toFixed(2) : '—'}</span>
           </div>
         </div>
       )}
@@ -186,7 +181,7 @@ export default function Sidebar() {
                   {item.view === 'history' && unviewedCount > 0 && (
                     <span className="text-m-cyan"><UnviewedBadge /></span>
                   )}
-                  {stagingCounts[item.view] > 0 && (
+                  {stagingCounts[VIEW_TO_MAP[item.view]] > 0 && (
                     <span className="text-m-cyan"><UnviewedBadge /></span>
                   )}
                   {item.disabled && (

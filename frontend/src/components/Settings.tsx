@@ -2,6 +2,8 @@ import { useEffect, useState, useRef, useCallback } from 'react'
 import { getSettings, getCaptureStatus, setApiKey, testApiKey, removeApiKey, updateConfig, migrateStorage, browseFolder, getCliStatus, cliLogin, cliLogout, getCliLatestVersion, cliUpdate, setAutoPhase } from '../lib/api'
 import type { AppSettings } from '../lib/api'
 import type { OverlaySettings } from '../lib/types'
+import { useStore } from '../lib/store'
+import ProfileSettings from './ProfileSettings'
 
 type KeyStatus = 'idle' | 'testing' | 'valid' | 'invalid' | 'saving' | 'saved' | 'error'
 
@@ -14,7 +16,7 @@ const CORNERS = [
   { value: 'bottom-right', label: 'BR' },
 ] as const
 
-const RESTART_KEYS = new Set(['p1_workers', 'p2_workers', 'storage_path', 'hardware_acceleration'])
+const RESTART_KEYS = new Set(['p1_workers', 'p2_workers', 'storage_path', 'hardware_acceleration', 'resource_mode'])
 
 function SectionHeader({ tag, title: _title, desc }: { tag: string; title: string; desc: string }) {
   return (
@@ -89,6 +91,7 @@ function Slider({ min, max, step, value, onChange, unit, marks: _marks }: {
 
 export default function Settings() {
   const [config, setConfig] = useState<AppSettings | null>(null)
+  const [playerTagInput, setPlayerTagInput] = useState('')
   const [keyInput, setKeyInput] = useState('')
   const [status, setStatus] = useState<KeyStatus>('idle')
   const [statusMsg, setStatusMsg] = useState('')
@@ -134,10 +137,19 @@ export default function Settings() {
   // restarting, every key in this map is reverted (UI + backend) to its
   // snapshotted original. Keyed empty = no pending changes.
   const [restartOriginals, setRestartOriginals] = useState<Record<string, any>>({})
+  const saveQueue = useRef<Promise<void>>(Promise.resolve())
+  const pendingConfig = useRef<Record<string, unknown>>({})
+  const failedSaveKeys = useRef(new Set<string>())
+  const [pendingSaves, setPendingSaves] = useState(0)
+  const [reverting, setReverting] = useState(false)
+  const [saveError, setSaveError] = useState('')
   const restartDirty = Object.keys(restartOriginals).length > 0
 
   useEffect(() => {
-    getSettings().then(setConfig).catch((e) => console.error('[Settings] fetch settings failed:', e))
+    getSettings().then(value => {
+      setConfig(value)
+      setPlayerTagInput(value.player_gamertag || '')
+    }).catch((e) => console.error('[Settings] fetch settings failed:', e))
     getCaptureStatus().then(s => setStorageWarning(s.storage_warning || null)).catch(() => {})
     checkCli()
 
@@ -169,12 +181,20 @@ export default function Settings() {
   // Settings whose effects only land at engine/process startup. Changing any
   // of these reveals a sticky bottom-right RESTART REQUIRED toast.
   function saveConfig(key: string, value: any) {
+    if (reverting) return
     if (RESTART_KEYS.has(key)) {
       // Track originals so a dismiss can revert. Only snapshot the very first
       // change per key — subsequent changes still revert to the truly-original
       // value, not an intermediate. If the new value equals the snapshot we've
       // already taken, the change is a revert and the snapshot can be dropped.
       setRestartOriginals(prev => {
+        if (key === 'resource_mode' && config) {
+          const originals = { ...prev }
+          for (const affected of ['resource_mode', 'p1_workers', 'p2_workers', 'processing_guard_mode']) {
+            if (!(affected in originals)) originals[affected] = (config as any)[affected]
+          }
+          return originals
+        }
         if (key in prev) {
           if (prev[key] === value) {
             const { [key]: _, ...rest } = prev
@@ -187,20 +207,55 @@ export default function Settings() {
         return { ...prev, [key]: original }
       })
     }
-    updateConfig(key, value).catch((e) => console.error('[Settings] save config failed:', e))
+    const previousValue = config ? (config as any)[key] : undefined
+    pendingConfig.current[key] = value
+    setPendingSaves(count => count + 1)
+    setSaveError('')
+    saveQueue.current = saveQueue.current.then(async () => {
+      try {
+        await updateConfig(key, value)
+        if (pendingConfig.current[key] === value) delete pendingConfig.current[key]
+        if (key === 'resource_mode') {
+          const effective = await getSettings()
+          setConfig({ ...effective, ...pendingConfig.current })
+          useStore.getState().setResourceMode(effective.resource_mode)
+        }
+        failedSaveKeys.current.delete(key)
+        if (failedSaveKeys.current.size === 0) setSaveError('')
+      } catch (error) {
+        if (pendingConfig.current[key] === value) delete pendingConfig.current[key]
+        failedSaveKeys.current.add(key)
+        setSaveError(error instanceof Error ? error.message : 'Could not save settings')
+        setConfig(current => current && (current as any)[key] === value
+          ? { ...current, [key]: previousValue }
+          : current)
+      } finally {
+        setPendingSaves(count => count - 1)
+      }
+    })
     setConfig(prev => prev ? { ...prev, [key]: value } : prev)
   }
 
-  function dismissRestart() {
+  async function dismissRestart() {
+    setReverting(true)
+    await saveQueue.current
     // Revert every pending restart-key change back to its original value
     // (both backend and local UI). Then clear the pending set so the toast hides.
-    Object.entries(restartOriginals).forEach(([key, originalValue]) => {
-      updateConfig(key, originalValue).catch((e) =>
-        console.error('[Settings] revert failed:', e)
-      )
-      setConfig(prev => prev ? { ...prev, [key]: originalValue } : prev)
-    })
-    setRestartOriginals({})
+    try {
+      for (const [key, originalValue] of Object.entries(restartOriginals)) {
+        await updateConfig(key, originalValue)
+      }
+      const effective = await getSettings()
+      setConfig(effective)
+      useStore.getState().setResourceMode(effective.resource_mode)
+      failedSaveKeys.current.clear()
+      setSaveError('')
+      setRestartOriginals({})
+    } catch (error) {
+      setSaveError(error instanceof Error ? error.message : 'Could not revert settings')
+    } finally {
+      setReverting(false)
+    }
   }
 
   function relaunchApp() {
@@ -209,10 +264,12 @@ export default function Settings() {
     else window.location.reload()  // dev-mode fallback (no Electron bridge)
   }
 
-  function restartNow() {
+  async function restartNow() {
     // The new values were already persisted on each saveConfig call; the
     // restart just makes them take effect. Clear the originals map so React
     // doesn't trigger a revert if the relaunch is interrupted.
+    await saveQueue.current
+    if (failedSaveKeys.current.size > 0) return
     setRestartOriginals({})
     relaunchApp()
   }
@@ -336,7 +393,7 @@ export default function Settings() {
   if (!config) return null
 
   return (
-    <div className="max-w-7xl mx-auto space-y-5">
+    <fieldset disabled={reverting} className="max-w-7xl mx-auto space-y-5 min-w-0 border-0">
       {/* Page header */}
       <div>
         <p className="label-tag text-m-green">SYSTEM // SYS.CONFIG</p>
@@ -345,12 +402,28 @@ export default function Settings() {
         </h2>
       </div>
 
+      {(pendingSaves > 0 || saveError) && (
+        <p role="status" className={`text-xs font-mono ${saveError ? 'text-m-red' : 'text-m-text-muted'}`}>
+          {saveError || 'Saving settings…'}
+        </p>
+      )}
+
       {/* ═══ RECORDING + PROCESSING — side by side ═══ */}
       <div className="flex gap-5">
         {/* Recording */}
         <div className="flex-1 border border-m-border bg-m-card">
           <SectionHeader tag="REC.CONFIG" title="RECORDING" desc="Video capture format, quality, and performance." />
           <div className="px-5 py-4 space-y-4">
+            <SettingRow label="CAPTURE">
+              <ToggleButton
+                options={[{ value: 'video', label: 'VIDEO + STATS' }, { value: 'stats', label: 'STATS ONLY' }]}
+                value={config.capture_mode || 'video'}
+                onChange={value => saveConfig('capture_mode', value)}
+              />
+            </SettingRow>
+            <p className="text-[10px] font-mono text-m-text-muted">
+              Stats only retains detection evidence while skipping full gameplay video. Applies to the next run.
+            </p>
             <SettingRow label="ENCODER">
               <ToggleButton
                 options={[{ value: 'hevc', label: 'HEVC' }, { value: 'h264', label: 'H.264' }]}
@@ -405,6 +478,25 @@ export default function Settings() {
         <div className="flex-1 border border-m-border bg-m-card">
           <SectionHeader tag="PROC.CONFIG" title="PROCESSING" desc="Concurrent analysis worker limits." />
           <div className="px-5 py-4 space-y-4">
+            <SettingRow label="RESOURCE MODE">
+              <ToggleButton
+                options={[{ value: 'balanced', label: 'BALANCED' }, { value: 'low', label: 'LOW' }]}
+                value={config.resource_mode || 'balanced'}
+                onChange={value => saveConfig('resource_mode', value)}
+              />
+            </SettingRow>
+            <p className="text-[10px] font-mono text-m-text-muted">
+              Low mode shares one worker across scorecards, highlights and previews. It also selects the full-game guard and disables dashboard animation. Restart to apply worker limits.
+            </p>
+            {config.resource_mode === 'low' && config.hardware_acceleration && (
+              <SettingRow label="BACKGROUND VIDEO DECODER">
+                <ToggleButton
+                  options={[{ value: 'windows', label: 'WINDOWS DEFAULT' }, { value: 'integrated', label: 'INTEGRATED GPU' }]}
+                  value={config.low_decode_adapter || 'windows'}
+                  onChange={value => saveConfig('low_decode_adapter', value)}
+                />
+              </SettingRow>
+            )}
             <SettingRow label="P1 // STATS">
               <Slider min={1} max={8} step={1} value={config.p1_workers}
                 onChange={v => saveConfig('p1_workers', v)} />
@@ -450,21 +542,24 @@ export default function Settings() {
                 />
               </SettingRow>
               <p className="text-[9px] font-mono text-m-text-muted/60 text-right">
-                RUN ONLY: PROCESS IN LOBBY, PAUSE DURING RECORDING // FULL GAME: PAUSE WHILE MARATHON IS OPEN
+                RUN ONLY resumes OCR and highlights after the match. FULL GAME resumes them when Marathon closes.
               </p>
-              <SettingRow label="UI GPU">
+              <SettingRow label="HARDWARE ACCELERATION">
                 <ToggleButton
                   options={[{ value: 'off', label: 'OFF' }, { value: 'on', label: 'ON' }]}
                   value={config.hardware_acceleration ? 'on' : 'off'}
                   onChange={v => saveConfig('hardware_acceleration', v === 'on')}
                 />
               </SettingRow>
+              <p className="text-[9px] font-mono text-m-text-muted/60 text-right">
+                Uses the GPU video decoder for supported HUD scans and scrub previews.
+              </p>
             </div>
 
             <div className="pt-1 border-t border-m-border/30">
               <p className="text-[9px] font-mono text-m-text-muted tracking-wider">
                 P1 = FRAMES + STATS — P2 = NARRATIVE + CLIPS<br/>
-                <span className="text-m-yellow/40">WORKERS + UI GPU REQUIRE RESTART · OTHER TOGGLES APPLY NOW</span>
+                <span className="text-m-yellow/40">RESTART FOR WORKER COUNTS AND DASHBOARD GPU CHANGES</span>
               </p>
             </div>
           </div>
@@ -586,9 +681,9 @@ export default function Settings() {
 
             <div className="pt-1 border-t border-m-border/30">
               <p className="text-[9px] font-mono text-m-text-muted tracking-wider">
-                ALPHA = LOCAL OCR + ML (FREE, OFFLINE, &lt;2s)<br/>
-                HYBRID = LOCAL FIRST, CLAUDE FALLBACK (~$0.01/RUN)<br/>
-                CLAUDE = API/CLI ONLY (PAID, MOST ACCURATE)<br/>
+                ALPHA = LOCAL OCR + ML (OFFLINE)<br/>
+                HYBRID = LOCAL FIRST, CLAUDE FALLBACK<br/>
+                CLAUDE = API/CLI IMAGE ANALYSIS<br/>
                 <span className="text-m-green">ALPHA RECOMMENDED FOR MOST USERS</span>
                 {config.processor_mode !== 'alpha' && (
                   <><br/><span className="text-m-yellow/60">UPLOAD SHRINK = 1568PX FRAMES BEFORE UPLOAD (LESS BANDWIDTH/PING — VERIFY STATS)</span></>
@@ -804,6 +899,21 @@ export default function Settings() {
           </div>
         </div>
       </div>
+
+      <section className="border border-m-border bg-m-card">
+        <SectionHeader tag="PLAYER IDENTITY" title="PLAYER IDENTITY" desc="Your full gamertag helps identify your column in squad results." />
+        <div className="px-5 py-4 flex items-center gap-3">
+          <label className="label-tag text-m-text-muted" htmlFor="player-gamertag">PLAYER TAG</label>
+          <input id="player-gamertag" value={playerTagInput} onChange={event => setPlayerTagInput(event.target.value)}
+            autoComplete="off" placeholder="Optional · Runner#1234"
+            className="flex-1 bg-m-black border border-m-border px-3 py-2 text-xs font-mono text-m-text" />
+          <button type="button" disabled={pendingSaves > 0 || playerTagInput.trim() === (config.player_gamertag || '')}
+            onClick={() => saveConfig('player_gamertag', playerTagInput.trim())}
+            className="label-tag text-m-cyan disabled:opacity-40">SAVE</button>
+        </div>
+      </section>
+
+      <ProfileSettings />
 
       {/* ═══ AUTHENTICATION ═══ */}
       <div className="border border-m-border bg-m-card">
@@ -1026,7 +1136,7 @@ export default function Settings() {
       {/* Version info */}
       <div className="flex justify-between text-2xs font-mono text-m-text-muted">
         <span>runlog.exe v1.0.0</span>
-        <span>LOCAL-FIRST // NO CLOUD // NO TELEMETRY</span>
+        <span>LOCAL DATA // {config.processor_mode === 'alpha' ? 'LOCAL PROCESSING' : 'REMOTE AI ENABLED'}</span>
       </div>
 
       {/* Sticky RESTART REQUIRED toast — shown when a setting that's only read
@@ -1042,12 +1152,14 @@ export default function Settings() {
             </div>
             <button
               onClick={restartNow}
+              disabled={pendingSaves > 0}
               className="px-3 py-1.5 text-2xs font-mono tracking-widest border border-m-yellow/60 text-m-yellow bg-m-yellow/10 hover:bg-m-yellow/20 transition-colors"
             >
               RESTART NOW
             </button>
             <button
               onClick={dismissRestart}
+              disabled={pendingSaves > 0}
               className="px-2 py-1.5 text-2xs font-mono text-m-text-muted hover:text-m-text"
               aria-label="Cancel and revert"
               title="Cancel and revert pending changes"
@@ -1057,6 +1169,6 @@ export default function Settings() {
           </div>
         </div>
       )}
-    </div>
+    </fieldset>
   )
 }

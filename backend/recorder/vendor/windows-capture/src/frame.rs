@@ -24,6 +24,8 @@ pub enum Error {
     InvalidSize,
     #[error("Invalid title bar height")]
     InvalidTitleBarSize,
+    #[error("Encoder snapshot dimensions, format, or device no longer match the captured frame")]
+    IncompatibleSnapshot,
     #[error("This color format is not supported for saving as an image")]
     UnsupportedFormat,
     #[error("Failed to encode the image buffer to image bytes with the specified format: {0}")]
@@ -203,7 +205,7 @@ impl<'a> Frame<'a> {
             self.d3d_device.CreateTexture2D(&texture_desc, None, Some(&mut texture))?;
         }
         let texture = texture.expect("CreateTexture2D returned no encoder snapshot");
-        self.copy_to_encoder_snapshot(&texture);
+        self.copy_to_encoder_snapshot(&texture)?;
 
         let dxgi_surface: IDXGISurface = texture.cast()?;
         let inspectable = unsafe { CreateDirect3D11SurfaceFromDXGISurface(&dxgi_surface)? };
@@ -212,10 +214,26 @@ impl<'a> Frame<'a> {
     }
 
     /// Refresh a retained encoder texture with the current WGC frame on-GPU.
-    pub fn copy_to_encoder_snapshot(&self, texture: &ID3D11Texture2D) {
+    pub fn copy_to_encoder_snapshot(&self, texture: &ID3D11Texture2D) -> Result<(), Error> {
+        let mut source = D3D11_TEXTURE2D_DESC::default();
+        let mut destination = D3D11_TEXTURE2D_DESC::default();
         unsafe {
+            self.frame_texture.GetDesc(&mut source);
+            texture.GetDesc(&mut destination);
+            let device: ID3D11Device = texture.GetDevice()?;
+            if source.Width != destination.Width
+                || source.Height != destination.Height
+                || source.Format != destination.Format
+                || source.ArraySize != destination.ArraySize
+                || source.MipLevels != destination.MipLevels
+                || source.SampleDesc != destination.SampleDesc
+                || &device != self.d3d_device
+            {
+                return Err(Error::IncompatibleSnapshot);
+            }
             self.context.CopyResource(texture, &self.frame_texture);
         }
+        Ok(())
     }
 
     /// Gets the frame buffer.
@@ -224,7 +242,7 @@ impl<'a> Frame<'a> {
     ///
     /// A `FrameBuffer` containing the frame data.
     #[inline]
-    pub fn buffer(&mut self) -> Result<FrameBuffer, Error> {
+    pub fn buffer(&mut self) -> Result<FrameBuffer<'_>, Error> {
         // Texture Settings
         let texture_desc = D3D11_TEXTURE2D_DESC {
             Width: self.width,
@@ -299,7 +317,7 @@ impl<'a> Frame<'a> {
         start_height: u32,
         end_width: u32,
         end_height: u32,
-    ) -> Result<FrameBuffer, Error> {
+    ) -> Result<FrameBuffer<'_>, Error> {
         if start_width >= end_width || start_height >= end_height {
             return Err(Error::InvalidSize);
         }
@@ -386,7 +404,7 @@ impl<'a> Frame<'a> {
     ///
     /// A `FrameBuffer` containing the frame data without the title bar.
     #[inline]
-    pub fn buffer_without_title_bar(&mut self) -> Result<FrameBuffer, Error> {
+    pub fn buffer_without_title_bar(&mut self) -> Result<FrameBuffer<'_>, Error> {
         if let Some(title_bar_height) = self.title_bar_height {
             if title_bar_height >= self.height {
                 return Err(Error::InvalidTitleBarSize);

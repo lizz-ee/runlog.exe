@@ -5,6 +5,7 @@ use std::sync::{Arc, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 
 use parking_lot::Mutex;
+use windows::Graphics::Capture::GraphicsCaptureSession;
 use windows::Win32::Foundation::{HANDLE, LPARAM, S_FALSE, WPARAM};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext};
 use windows::Win32::System::Com::CoIncrementMTAUsage;
@@ -44,6 +45,7 @@ pub struct CaptureControl<T: GraphicsCaptureApiHandler + Send + 'static, E> {
     thread_handle: Option<JoinHandle<Result<(), GraphicsCaptureApiError<E>>>>,
     halt_handle: Arc<AtomicBool>,
     callback: Arc<Mutex<T>>,
+    session: Option<GraphicsCaptureSession>,
 }
 
 impl<T: GraphicsCaptureApiHandler + Send + 'static, E> CaptureControl<T, E> {
@@ -66,7 +68,19 @@ impl<T: GraphicsCaptureApiHandler + Send + 'static, E> CaptureControl<T, E> {
         halt_handle: Arc<AtomicBool>,
         callback: Arc<Mutex<T>>,
     ) -> Self {
-        Self { thread_handle: Some(thread_handle), halt_handle, callback }
+        Self { thread_handle: Some(thread_handle), halt_handle, callback, session: None }
+    }
+
+    /// Set and read back the delivery interval on the running WGC session.
+    pub fn set_minimum_update_interval(&self, duration: std::time::Duration) -> WindowsResult<()> {
+        use windows::Win32::Foundation::{E_HANDLE, E_FAIL};
+        let session = self.session.as_ref().ok_or(E_HANDLE)?;
+        let interval = duration.into();
+        session.SetMinUpdateInterval(interval)?;
+        if session.MinUpdateInterval()? != interval {
+            return Err(E_FAIL.into());
+        }
+        Ok(())
     }
 
     /// Checks to see if the capture thread is finished.
@@ -372,7 +386,7 @@ pub trait GraphicsCaptureApiHandler: Sized {
         Self: Send + 'static,
         <Self as GraphicsCaptureApiHandler>::Flags: Send,
     {
-        let (halt_sender, halt_receiver) = mpsc::channel::<Arc<AtomicBool>>();
+        let (halt_sender, halt_receiver) = mpsc::channel();
         let (callback_sender, callback_receiver) = mpsc::channel::<Arc<Mutex<Self>>>();
 
         let thread_handle =
@@ -456,7 +470,7 @@ pub trait GraphicsCaptureApiHandler: Sized {
 
                 // Send halt handle
                 let halt_handle = capture.halt_handle();
-                halt_sender.send(halt_handle).unwrap();
+                halt_sender.send((halt_handle, capture.session().clone())).unwrap();
 
                 // Send callback
                 callback_sender.send(callback).unwrap();
@@ -510,7 +524,7 @@ pub trait GraphicsCaptureApiHandler: Sized {
                 Ok(())
             });
 
-        let Ok(halt_handle) = halt_receiver.recv() else {
+        let Ok((halt_handle, session)) = halt_receiver.recv() else {
             match thread_handle.join() {
                 Ok(result) => return Err(result.err().unwrap()),
                 Err(_) => {
@@ -528,7 +542,9 @@ pub trait GraphicsCaptureApiHandler: Sized {
             }
         };
 
-        Ok(CaptureControl::new(thread_handle, halt_handle, callback))
+        let mut control = CaptureControl::new(thread_handle, halt_handle, callback);
+        control.session = Some(session);
+        Ok(control)
     }
 
     /// Function that will be called to create the struct. The flags can be

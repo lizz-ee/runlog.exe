@@ -8,6 +8,7 @@ Provides:
 - Interactive chat with tool access (Haiku)
 """
 
+import hashlib
 import json
 import os
 import subprocess
@@ -18,14 +19,14 @@ from typing import Generator
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy.orm import Session
-from sqlalchemy import func
+from sqlalchemy.orm import Session, joinedload
+from sqlalchemy import Integer, cast, func
 
 from ..database import get_db, SessionLocal
 from ..models import Run, Runner, SpawnPoint, Session as SessionModel
 from ..config import settings
 from .. import ai_client
-from ..utils import calc_kd, calc_survival_rate
+from ..utils import calc_survival_rate, observed_kd, observed_outcomes, observed_total
 
 router = APIRouter()
 
@@ -57,20 +58,19 @@ def format_session_code(session_index: int) -> str:
         return f":{num:02d}{chr(65 + first)}{chr(65 + second)}:"
 
 
+def _session_indices(db: Session):
+    rows = db.query(SessionModel.id).join(Run, Run.session_id == SessionModel.id).distinct().order_by(SessionModel.id)
+    return {sid: index for index, (sid,) in enumerate(rows, 1)}
+
+
 def get_session_index(db: Session, session_id: int) -> int:
     """Get the 1-based index of a session among sessions that have runs."""
-    sessions_with_runs = db.query(SessionModel.id).join(
-        Run, Run.session_id == SessionModel.id
-    ).distinct().order_by(SessionModel.id.asc()).all()
-    for i, (sid,) in enumerate(sessions_with_runs):
-        if sid == session_id:
-            return i + 1
-    return 0
+    return _session_indices(db).get(session_id, 0)
 
 
 # ── Briefing cache ──────────────────────────────────────────────
 import threading
-_briefing_cache = {"session_id": None, "run_count": 0, "text": None}
+_briefing_cache = {"revision": None, "text": None}
 _briefing_lock = threading.Lock()
 
 
@@ -78,28 +78,38 @@ _briefing_lock = threading.Lock()
 # TOOL FUNCTIONS — read-only DB queries the AI can call
 # ═══════════════════════════════════════════════════════════════
 
+def _observed_average(runs, field, digits=0):
+    values = [getattr(run, field) for run in runs if getattr(run, field) is not None]
+    return round(sum(values) / len(values), digits) if values else None
+
+
+def _outcome(survived):
+    if survived is None:
+        return "unconfirmed"
+    return "extracted" if survived else "eliminated"
+
+
 def tool_get_overview_stats(db: Session, **kwargs) -> dict:
     """Career-wide stats summary."""
-    runs = db.query(Run).all()
-    total = len(runs)
-    if total == 0:
+    runs = db.query(Run.survived, Run.runner_eliminations, Run.combatant_eliminations, Run.deaths,
+                    Run.loot_value_total, Run.duration_seconds).all()
+    if not runs:
         return {"total_runs": 0, "message": "No runs recorded yet."}
-    survived = sum(1 for r in runs if r.survived)
-    pve = sum(r.combatant_eliminations or 0 for r in runs)
-    pvp = sum(r.runner_eliminations or 0 for r in runs)
-    deaths = sum(r.deaths or 0 for r in runs)
-    loot = sum(r.loot_value_total or 0 for r in runs)
-    time_s = sum(r.duration_seconds or 0 for r in runs)
+    kd, known_kd = observed_kd(runs)
+    loot = observed_total(r.loot_value_total for r in runs)
+    time_s = observed_total(r.duration_seconds for r in runs)
+    complete_kills = [r.runner_eliminations + r.combatant_eliminations for r in runs
+                      if r.runner_eliminations is not None and r.combatant_eliminations is not None]
     return {
-        "total_runs": total,
-        "survival_rate": calc_survival_rate(survived, total),
-        "total_runner_kills": pvp,
-        "total_pve_kills": pve,
-        "kd_ratio": calc_kd(pvp, deaths),
-        "total_loot": round(loot),
-        "total_time_minutes": round(time_s / 60),
-        "avg_loot_per_run": round(loot / total),
-        "avg_kills_per_run": round((pve + pvp) / total, 1),
+        "total_runs": len(runs),
+        **observed_outcomes(runs),
+        "total_runner_kills": observed_total(r.runner_eliminations for r in runs),
+        "total_pve_kills": observed_total(r.combatant_eliminations for r in runs),
+        "kd_ratio": kd, "known_kd_samples": known_kd,
+        "total_loot": round(loot) if loot is not None else None,
+        "total_time_minutes": round(time_s / 60) if time_s is not None else None,
+        "avg_loot_per_run": _observed_average(runs, "loot_value_total"),
+        "avg_kills_per_run": round(sum(complete_kills) / len(complete_kills), 1) if complete_kills else None,
     }
 
 
@@ -120,58 +130,69 @@ def tool_get_session_summary(db: Session, session_id: int = None, **kwargs) -> d
     if current_session_id is None and not session_id:
         session_code = "RECALL//" + session_code
 
-    from sqlalchemy.orm import joinedload
-    runs = db.query(Run).options(joinedload(Run.runner)).filter(Run.session_id == session.id).all()
+    runs = db.query(
+        Run.survived, Run.runner_eliminations, Run.combatant_eliminations, Run.deaths, Run.crew_revives,
+        Run.loot_value_total, Run.duration_seconds, Run.map_name, Run.grade, Run.kills, Runner.name.label("shell"),
+    ).outerjoin(Runner, Run.runner_id == Runner.id).filter(Run.session_id == session.id).all()
     total = len(runs)
     if total == 0:
         return {"session_id": session.id, "session_code": session_code,
                 "date": str(session.started_at), "run_count": 0,
                 "message": "No runs in this session yet."}
-    survived = sum(1 for r in runs if r.survived)
-    pvp = sum(r.runner_eliminations or 0 for r in runs)
-    pve = sum(r.combatant_eliminations or 0 for r in runs)
-    loot = sum(r.loot_value_total or 0 for r in runs)
-    time_s = sum(r.duration_seconds or 0 for r in runs)
-    deaths = sum(r.deaths or 0 for r in runs)
-    revives = sum(r.crew_revives or 0 for r in runs)
-    maps = list(set(r.map_name for r in runs if r.map_name))
-    shells = list(set(r.runner.name for r in runs if r.runner))
-    best = max(runs, key=lambda r: (r.grade or 'Z', r.loot_value_total or 0))
+    loot = observed_total(r.loot_value_total for r in runs)
+    time_s = observed_total(r.duration_seconds for r in runs)
+    maps = sorted({r.map_name for r in runs if r.map_name})
+    shells = sorted({r.shell for r in runs if r.shell})
+    grade_rank = {grade: score for score, grade in enumerate('FDCBAS', 1)}
+    best = max(runs, key=lambda r: (grade_rank.get(r.grade, 0), r.loot_value_total if r.loot_value_total is not None else float('-inf')))
     return {
         "session_id": session.id,
         "session_code": session_code,
         "date": str(session.started_at)[:10] if session.started_at else None,
         "run_count": total,
-        "survived": survived,
-        "survival_rate": calc_survival_rate(survived, total),
-        "total_runner_kills": pvp,
-        "total_pve_kills": pve,
-        "total_deaths": deaths,
-        "total_revives": revives,
-        "total_loot": round(loot),
-        "total_time_minutes": round(time_s / 60),
-        "avg_runner_kills_per_run": round(pvp / total, 1),
-        "avg_pve_kills_per_run": round(pve / total, 1),
+        **observed_outcomes(runs),
+        "total_runner_kills": observed_total(r.runner_eliminations for r in runs),
+        "total_pve_kills": observed_total(r.combatant_eliminations for r in runs),
+        "total_deaths": observed_total(r.deaths for r in runs),
+        "total_revives": observed_total(r.crew_revives for r in runs),
+        "total_loot": round(loot) if loot is not None else None,
+        "total_time_minutes": round(time_s / 60) if time_s is not None else None,
+        "avg_runner_kills_per_run": _observed_average(runs, "runner_eliminations", 1),
+        "avg_pve_kills_per_run": _observed_average(runs, "combatant_eliminations", 1),
         "maps_played": maps,
-        "shells_used": [s for s in shells if s],
-        "best_run": {"grade": best.grade, "map": best.map_name, "kills": (best.combatant_eliminations or 0) + (best.runner_eliminations or 0), "loot": best.loot_value_total},
+        "shells_used": shells,
+        "best_run": {"grade": best.grade, "map": best.map_name, "kills": best.kills, "loot": best.loot_value_total},
     }
+
+
+def _matching_shells(db: Session, query: str):
+    """Prefer an exact shell name, allowing partial names only when unambiguous."""
+    term = query.strip().lower()
+    if not term:
+        return []
+    matches = db.query(Runner.id, Runner.name).filter(
+        func.lower(func.trim(Runner.name)).contains(term, autoescape=True)
+    ).order_by(Runner.id).all()
+    exact = [row for row in matches if row.name.strip().lower() == term]
+    if exact:
+        return exact
+    return matches if len({row.name.strip().lower() for row in matches}) == 1 else []
 
 
 def tool_get_runs(db: Session, map: str = None, shell: str = None, outcome: str = None,
                   last_n: int = None, grade: str = None, session_id: int = None, **kwargs) -> list:
     """Filtered list of runs."""
-    q = db.query(Run)
+    q = db.query(Run).options(joinedload(Run.runner))
     if map:
         q = q.filter(Run.map_name.ilike(f"%{map}%"))
     if outcome == "extracted":
         q = q.filter(Run.survived == True)
     elif outcome == "eliminated":
         q = q.filter(Run.survived == False)
+    elif outcome == "unconfirmed":
+        q = q.filter(Run.survived.is_(None))
     if shell:
-        runner = db.query(Runner).filter(Runner.name.ilike(f"%{shell}%")).first()
-        if runner:
-            q = q.filter(Run.runner_id == runner.id)
+        q = q.filter(Run.runner_id.in_([r.id for r in _matching_shells(db, shell)]))
     if grade:
         q = q.filter(Run.grade == grade.upper())
     if session_id:
@@ -182,32 +203,33 @@ def tool_get_runs(db: Session, map: str = None, shell: str = None, outcome: str 
     runs = q.all()
     return [{
         "run_id": r.id, "date": str(r.date)[:16] if r.date else None,
-        "map": r.map_name, "outcome": "extracted" if r.survived else "eliminated",
-        "runner_kills": r.runner_eliminations or 0, "pve_kills": r.combatant_eliminations or 0,
-        "deaths": r.deaths or 0, "revives": r.crew_revives or 0,
-        "loot": r.loot_value_total or 0, "grade": r.grade,
+        "map": r.map_name, "outcome": _outcome(r.survived),
+        "runner_kills": r.runner_eliminations, "pve_kills": r.combatant_eliminations,
+        "deaths": r.deaths, "revives": r.crew_revives,
+        "loot": r.loot_value_total, "grade": r.grade,
         "duration_seconds": r.duration_seconds,
         "primary_weapon": r.primary_weapon, "killed_by": r.killed_by,
-        "shell": db.query(Runner.name).filter(Runner.id == r.runner_id).scalar() if r.runner_id else None,
+        "shell": r.runner.name.strip() if r.runner else None,
     } for r in runs]
 
 
 def tool_get_stats_by_map(db: Session, map_name: str, **kwargs) -> dict:
     """Aggregate stats for a specific map."""
-    runs = db.query(Run).filter(Run.map_name.ilike(f"%{map_name}%")).all()
+    runs = db.query(
+        Run.survived, Run.runner_eliminations, Run.combatant_eliminations, Run.deaths, Run.loot_value_total,
+        SpawnPoint.spawn_location,
+    ).outerjoin(SpawnPoint, Run.spawn_point_id == SpawnPoint.id).filter(
+        Run.map_name.icontains(map_name, autoescape=True)
+    ).all()
     total = len(runs)
     if total == 0:
         return {"map": map_name, "total_runs": 0, "message": "No runs on this map."}
-    survived = sum(1 for r in runs if r.survived)
-    pvp = sum(r.runner_eliminations or 0 for r in runs)
-    pve = sum(r.combatant_eliminations or 0 for r in runs)
-    deaths = sum(r.deaths or 0 for r in runs)
-    loot = sum(r.loot_value_total or 0 for r in runs)
+    kd, known_kd = observed_kd(runs)
     # Best/worst spawn
     spawn_stats = {}
     for r in runs:
-        if r.spawn_point_id:
-            sp = db.query(SpawnPoint.spawn_location).filter(SpawnPoint.id == r.spawn_point_id).scalar()
+        if r.survived is not None:
+            sp = r.spawn_location
             if sp and not sp.startswith("VCTR//"):
                 if sp not in spawn_stats:
                     spawn_stats[sp] = {"runs": 0, "survived": 0}
@@ -218,43 +240,40 @@ def tool_get_stats_by_map(db: Session, map_name: str, **kwargs) -> dict:
     worst_spawn = min(spawn_stats.items(), key=lambda x: x[1]["survived"] / x[1]["runs"] if x[1]["runs"] > 0 else 0)[0] if spawn_stats else None
     return {
         "map": map_name, "total_runs": total,
-        "survival_rate": calc_survival_rate(survived, total),
-        "avg_runner_kills": round(pvp / total, 1),
-        "avg_pve_kills": round(pve / total, 1),
-        "avg_loot": round(loot / total),
-        "kd_ratio": calc_kd(pvp, deaths),
+        **observed_outcomes(runs),
+        "avg_runner_kills": _observed_average(runs, "runner_eliminations", 1),
+        "avg_pve_kills": _observed_average(runs, "combatant_eliminations", 1),
+        "avg_loot": _observed_average(runs, "loot_value_total"),
+        "kd_ratio": kd, "known_kd_samples": known_kd,
         "best_spawn": best_spawn, "worst_spawn": worst_spawn,
     }
 
 
 def tool_get_stats_by_shell(db: Session, shell_name: str, **kwargs) -> dict:
     """Aggregate stats for a specific shell."""
-    runner = db.query(Runner).filter(Runner.name.ilike(f"%{shell_name}%")).first()
-    if not runner:
-        return {"shell": shell_name, "total_runs": 0, "message": "Shell not found."}
-    runs = db.query(Run).filter(Run.runner_id == runner.id).all()
+    matches = _matching_shells(db, shell_name)
+    if not matches:
+        return {"shell": shell_name, "total_runs": 0, "message": "No unique matching shell."}
+    name = matches[0].name.strip()
+    runs = db.query(Run).filter(Run.runner_id.in_([row.id for row in matches])).all()
     total = len(runs)
     if total == 0:
-        return {"shell": runner.name, "total_runs": 0}
-    survived = sum(1 for r in runs if r.survived)
-    pvp = sum(r.runner_eliminations or 0 for r in runs)
-    pve = sum(r.combatant_eliminations or 0 for r in runs)
-    deaths = sum(r.deaths or 0 for r in runs)
-    loot = sum(r.loot_value_total or 0 for r in runs)
+        return {"shell": name, "total_runs": 0}
+    kd, known_kd = observed_kd(runs)
     weapons = {}
     for r in runs:
         if r.primary_weapon:
             weapons[r.primary_weapon] = weapons.get(r.primary_weapon, 0) + 1
-    fav_weapon = max(weapons, key=weapons.get) if weapons else None
-    grades = [r.grade for r in runs if r.grade]
+    fav_weapon = min(weapons, key=lambda weapon: (-weapons[weapon], weapon)) if weapons else None
+    grades = [r.grade for r in runs if r.grade in ("S", "A", "B", "C", "D", "F")]
     best_grade = min(grades, key=lambda g: "SABCDF".index(g)) if grades else None
     return {
-        "shell": runner.name, "total_runs": total,
-        "survival_rate": calc_survival_rate(survived, total),
-        "avg_runner_kills": round(pvp / total, 1),
-        "avg_pve_kills": round(pve / total, 1),
-        "avg_loot": round(loot / total),
-        "kd_ratio": calc_kd(pvp, deaths),
+        "shell": name, "total_runs": total,
+        **observed_outcomes(runs),
+        "avg_runner_kills": _observed_average(runs, "runner_eliminations", 1),
+        "avg_pve_kills": _observed_average(runs, "combatant_eliminations", 1),
+        "avg_loot": _observed_average(runs, "loot_value_total"),
+        "kd_ratio": kd, "known_kd_samples": known_kd,
         "favorite_weapon": fav_weapon, "best_grade": best_grade,
     }
 
@@ -265,9 +284,7 @@ def tool_get_death_stats(db: Session, last_n: int = None, map: str = None, shell
     if map:
         q = q.filter(Run.map_name.ilike(f"%{map}%"))
     if shell:
-        runner = db.query(Runner).filter(Runner.name.ilike(f"%{shell}%")).first()
-        if runner:
-            q = q.filter(Run.runner_id == runner.id)
+        q = q.filter(Run.runner_id.in_([r.id for r in _matching_shells(db, shell)]))
     q = q.order_by(Run.date.desc())
     if last_n:
         q = q.limit(last_n)
@@ -276,11 +293,11 @@ def tool_get_death_stats(db: Session, last_n: int = None, map: str = None, shell
     for r in deaths:
         if r.killed_by:
             killers[r.killed_by] = killers.get(r.killed_by, 0) + 1
-    avg_surv_time = sum(r.duration_seconds or 0 for r in deaths) / len(deaths) if deaths else 0
+    avg_surv_time = _observed_average(deaths, "duration_seconds")
     return {
         "total_deaths": len(deaths),
         "top_killers": sorted([{"gamertag": k, "kills": v} for k, v in killers.items()], key=lambda x: -x["kills"])[:5],
-        "avg_survival_seconds": round(avg_surv_time),
+        "avg_survival_seconds": avg_surv_time,
     }
 
 
@@ -291,18 +308,20 @@ def tool_get_weapon_stats(db: Session, **kwargs) -> dict:
     for r in runs:
         w = r.primary_weapon
         if w not in weapons:
-            weapons[w] = {"times_used": 0, "survived": 0, "kills": 0}
+            weapons[w] = {"times_used": 0, "survived": 0, "kills": 0, "known_outcomes": 0, "known_kills": 0}
         weapons[w]["times_used"] += 1
+        weapons[w]["known_outcomes"] += int(r.survived is not None)
+        weapons[w]["known_kills"] += int(r.kills is not None)
         if r.survived:
             weapons[w]["survived"] += 1
-        weapons[w]["kills"] += (r.runner_eliminations or 0) + (r.combatant_eliminations or 0)
+        weapons[w]["kills"] += r.kills or 0
     result = []
     for name, stats in sorted(weapons.items(), key=lambda x: -x[1]["times_used"]):
         result.append({
             "weapon": name,
             "times_used": stats["times_used"],
-            "survival_rate": calc_survival_rate(stats["survived"], stats["times_used"]),
-            "avg_kills": round(stats["kills"] / stats["times_used"], 1),
+            "survival_rate": calc_survival_rate(stats["survived"], stats["known_outcomes"]) if stats["known_outcomes"] else None,
+            "avg_kills": round(stats["kills"] / stats["known_kills"], 1) if stats["known_kills"] else None,
         })
     return {"weapons": result}
 
@@ -310,67 +329,46 @@ def tool_get_weapon_stats(db: Session, **kwargs) -> dict:
 def tool_get_performance_trend(db: Session, stat: str = "survival", range: str = "all",
                                 group_by: str = "session", **kwargs) -> list:
     """Time-series performance data."""
-    q = db.query(Run)
-    if range == "week":
-        q = q.filter(Run.date >= datetime.now(timezone.utc) - timedelta(days=7))
-    elif range == "month":
-        q = q.filter(Run.date >= datetime.now(timezone.utc) - timedelta(days=30))
-    runs = q.order_by(Run.date.asc()).all()
-    if not runs:
+    field = {
+        "survival": Run.survived, "runner_kills": Run.runner_eliminations, "pve_kills": Run.combatant_eliminations,
+        "loot": Run.loot_value_total, "revives": Run.crew_revives,
+    }.get(stat)
+    if field is None:
         return []
+    if group_by == "session":
+        # CAST prevents SQLite Boolean result conversion on SUM(survived).
+        numeric = cast(field, Integer) if stat == "survival" else field
+        q = db.query(Run.session_id, func.min(Run.date).label("date"), func.count(Run.id).label("runs"),
+                     func.count(field).label("known"), func.sum(numeric).label("value")).group_by(Run.session_id)
+    else:
+        q = db.query(Run.id, Run.date, field.label("value"))
+    if range in ("week", "month"):
+        days = 7 if range == "week" else 30
+        q = q.filter(Run.date >= datetime.now(timezone.utc) - timedelta(days=days))
 
     if group_by == "session":
-        groups = {}
-        for r in runs:
-            key = r.session_id or 0
-            if key not in groups:
-                groups[key] = []
-            groups[key].append(r)
+        rows = q.order_by(Run.session_id).all()
+        if not rows:
+            return []
+        indices = _session_indices(db)
         result = []
-        sorted_groups = sorted(groups.items())
-        # Build session code mapping for sessions with runs
-        session_codes = {}
-        code_idx = 1
-        for sid, _ in sorted_groups:
-            if sid:
-                session_codes[sid] = format_session_code(code_idx)
-                code_idx += 1
-            else:
-                session_codes[sid] = ":??:"
-        for i, (sid, grp) in enumerate(sorted_groups):
-            total = len(grp)
-            survived = sum(1 for r in grp if r.survived)
-            pvp = sum(r.runner_eliminations or 0 for r in grp)
-            pve = sum(r.combatant_eliminations or 0 for r in grp)
-            loot = sum(r.loot_value_total or 0 for r in grp)
-            revives = sum(r.crew_revives or 0 for r in grp)
-            val = {
-                "survival": calc_survival_rate(survived, total),
-                "runner_kills": pvp,
-                "pve_kills": pve,
-                "loot": round(loot),
-                "revives": revives,
-            }.get(stat, 0)
+        for row in rows:
+            value = row.value
+            if value is not None:
+                if stat == "survival":
+                    value = calc_survival_rate(value, row.known)
+                elif stat == "loot":
+                    value = round(value)
             result.append({
-                "label": session_codes.get(sid, f"S.{i + 1:02d}"),
-                "value": val,
-                "run_count": total,
-                "date": str(grp[0].date)[:10] if grp[0].date else None,
+                "label": format_session_code(indices.get(row.session_id, 0)), "value": value,
+                "run_count": row.runs, "date": str(row.date)[:10] if row.date else None,
             })
         return result
-    else:
-        # Group by individual run
-        return [{
-            "label": f"R.{r.id}",
-            "value": {
-                "survival": 100 if r.survived else 0,
-                "runner_kills": r.runner_eliminations or 0,
-                "pve_kills": r.combatant_eliminations or 0,
-                "loot": r.loot_value_total or 0,
-                "revives": r.crew_revives or 0,
-            }.get(stat, 0),
-            "date": str(r.date)[:10] if r.date else None,
-        } for r in runs]
+    return [{
+        "label": f"R.{row.id}",
+        "value": int(row.value) * 100 if stat == "survival" and row.value is not None else row.value,
+        "date": str(row.date)[:10] if row.date else None,
+    } for row in q.order_by(Run.date, Run.id)]
 
 
 def tool_get_spawn_stats(db: Session, map: str, spawn: str = None, **kwargs) -> list:
@@ -387,52 +385,21 @@ def tool_get_spawn_stats(db: Session, map: str, spawn: str = None, **kwargs) -> 
         if total == 0:
             result.append({"spawn": sp.spawn_location, "total_runs": 0})
             continue
-        survived = sum(1 for r in runs if r.survived)
-        loot = sum(r.loot_value_total or 0 for r in runs)
-        pvp = sum(r.runner_eliminations or 0 for r in runs)
         result.append({
             "spawn": sp.spawn_location,
-            "coordinates": f"({sp.game_coord_x:.1f}, {sp.game_coord_y:.1f})" if sp.game_coord_x else None,
+            "coordinates": f"({sp.game_coord_x:.1f}, {sp.game_coord_y:.1f})" if sp.game_coord_x is not None and sp.game_coord_y is not None else None,
             "total_runs": total,
-            "survival_rate": calc_survival_rate(survived, total),
-            "avg_loot": round(loot / total),
-            "avg_runner_kills": round(pvp / total, 1),
+            **observed_outcomes(runs),
+            "avg_loot": _observed_average(runs, "loot_value_total"),
+            "avg_runner_kills": _observed_average(runs, "runner_eliminations", 1),
         })
     return sorted(result, key=lambda x: -x["total_runs"])
 
 
 def tool_get_squad_stats(db: Session, **kwargs) -> list:
-    """Top squad mates with weighted scoring."""
-    from sqlalchemy.orm import load_only
-    runs = db.query(Run).options(load_only(
-        Run.squad_members, Run.survived, Run.loot_value_total, Run.player_gamertag,
-    )).all()
-    self_bases = {r.player_gamertag.split('#')[0].lower() for r in runs if r.player_gamertag}
-    mates = {}
-    for r in runs:
-        if not r.squad_members or not isinstance(r.squad_members, list):
-            continue
-        for name in r.squad_members:
-            if not name:
-                continue
-            base = name.split('#')[0].lower()
-            if base in self_bases:
-                continue
-            if base not in mates:
-                mates[base] = {"gamertag": name, "runs": 0, "survived": 0, "loot": 0}
-            if '#' in name and '#' not in mates[base]["gamertag"]:
-                mates[base]["gamertag"] = name
-            mates[base]["runs"] += 1
-            if r.survived:
-                mates[base]["survived"] += 1
-            mates[base]["loot"] += r.loot_value_total or 0
-    total_runs = len(runs)
-    overall_surv = calc_survival_rate(sum(1 for r in runs if r.survived), total_runs)
-    for m in mates.values():
-        m["survival_rate"] = calc_survival_rate(m["survived"], m["runs"])
-        m["survival_diff"] = round(m["survival_rate"] - overall_surv, 1)
-        m["avg_loot"] = round(m["loot"] / m["runs"]) if m["runs"] else 0
-    return sorted(mates.values(), key=lambda x: -x["runs"])[:7]
+    """Top squad mates using the same accepted observations as the dashboard."""
+    from .squad import get_squad_stats
+    return get_squad_stats(limit=7, db=db)
 
 
 def tool_get_run_detail(db: Session, run_id: int, **kwargs) -> dict:
@@ -445,11 +412,11 @@ def tool_get_run_detail(db: Session, run_id: int, **kwargs) -> dict:
     return {
         "run_id": r.id, "date": str(r.date)[:16] if r.date else None,
         "map": r.map_name, "shell": shell, "spawn": spawn,
-        "outcome": "extracted" if r.survived else "eliminated",
+        "outcome": _outcome(r.survived),
         "grade": r.grade, "summary": r.summary,
-        "runner_kills": r.runner_eliminations or 0, "pve_kills": r.combatant_eliminations or 0,
-        "deaths": r.deaths or 0, "revives": r.crew_revives or 0,
-        "loot": r.loot_value_total or 0, "duration_seconds": r.duration_seconds,
+        "runner_kills": r.runner_eliminations, "pve_kills": r.combatant_eliminations,
+        "deaths": r.deaths, "revives": r.crew_revives,
+        "loot": r.loot_value_total, "duration_seconds": r.duration_seconds,
         "primary_weapon": r.primary_weapon, "secondary_weapon": r.secondary_weapon,
         "killed_by": r.killed_by, "squad_members": r.squad_members,
     }
@@ -465,7 +432,7 @@ TOOLS = {
     "get_runs": {"fn": tool_get_runs, "desc": "Get filtered list of runs", "params": {
         "map": {"type": "string", "description": "Filter by map name"},
         "shell": {"type": "string", "description": "Filter by shell/runner name"},
-        "outcome": {"type": "string", "enum": ["extracted", "eliminated"], "description": "Filter by outcome"},
+        "outcome": {"type": "string", "enum": ["extracted", "eliminated", "unconfirmed"], "description": "Filter by outcome"},
         "last_n": {"type": "integer", "description": "Return only the last N runs"},
         "grade": {"type": "string", "description": "Filter by grade (S/A/B/C/D/F)"},
     }},
@@ -636,10 +603,19 @@ Current session: {json.dumps(session)}
 # API ENDPOINTS
 # ═══════════════════════════════════════════════════════════════
 
+def _briefing_snapshot(db: Session):
+    session = tool_get_session_summary(db)
+    career = tool_get_overview_stats(db) if session.get("run_count") else None
+    payload = json.dumps({"session": session, "career": career}, sort_keys=True, separators=(",", ":"))
+    revision = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return session, payload, revision
+
+
 @router.get("/session-summary")
 def get_session_summary_endpoint(db: Session = Depends(get_db)):
     """Get current session hero stats — pure DB, no AI."""
-    return tool_get_session_summary(db)
+    summary, _, revision = _briefing_snapshot(db)
+    return {**summary, "briefing_revision": revision}
 
 
 @router.get("/trends")
@@ -676,23 +652,9 @@ def chat_endpoint(body: ChatMessage, db: Session = Depends(get_db)):
 
 @router.post("/briefing")
 def briefing_endpoint(db: Session = Depends(get_db)):
-    """Generate session briefing. Cached per session + run count."""
-    summary = tool_get_session_summary(db)
-    session_id = summary.get("session_id")
-    run_count = summary.get("run_count", 0)
-
-    # Check cache (lock prevents concurrent generation for the same session)
-    with _briefing_lock:
-        if (_briefing_cache["session_id"] == session_id and
-            _briefing_cache["run_count"] == run_count and
-            _briefing_cache["text"]):
-            cached_text = _briefing_cache["text"]
-            def cached():
-                yield f"data: {json.dumps({'text': cached_text})}\n\n"
-                yield "data: [DONE]\n\n"
-            return StreamingResponse(cached(), media_type="text/event-stream")
-
-    if run_count == 0:
+    """Reuse the briefing while the data supplied to the model is identical."""
+    summary, payload, revision = _briefing_snapshot(db)
+    if not summary.get("run_count"):
         def empty():
             yield f"data: {json.dumps({'text': 'No runs processed this session. Complete a run to activate briefing, Runner.'})}\n\n"
             yield "data: [DONE]\n\n"
@@ -700,8 +662,8 @@ def briefing_endpoint(db: Session = Depends(get_db)):
 
     briefing_prompt = f"""Generate a tactical briefing for this session's runs. Keep it under 80 words.
 
-SESSION DATA:
-{json.dumps(summary, indent=2)}
+Use only these recorded session and career statistics. Null fields are unconfirmed.
+{payload}
 
 Format:
 - 2-3 lines summarizing what happened this session
@@ -710,20 +672,29 @@ Format:
 
 Be terse. Data-first. Address as Runner."""
 
-    messages = [{"role": "user", "content": briefing_prompt}]
-
-    collected = []
-
     def generate():
-        for chunk in _run_ai_with_tools(messages, db):
-            collected.append(chunk)
-            yield f"data: {json.dumps({'text': chunk})}\n\n"
-        # Cache the result (thread-safe write)
-        full_text = "".join(collected)
-        with _briefing_lock:
-            _briefing_cache["session_id"] = session_id
-            _briefing_cache["run_count"] = run_count
-            _briefing_cache["text"] = full_text
+        # A second simultaneous request reuses the first completed model response.
+        try:
+            with _briefing_lock:
+                if revision == _briefing_cache["revision"]:
+                    text = _briefing_cache["text"]
+                else:
+                    system = "You are UPLINK, the Runner's terse, data-first Marathon session analyst."
+                    if ai_client.prefer_api():
+                        text = ai_client.run_api_prompt(briefing_prompt, purpose="uplink", system=system, max_tokens=1024)
+                    else:
+                        text = ai_client.run_cli_prompt(f"{system}\n\n{briefing_prompt}", purpose="uplink", timeout=60)
+                    if not text or not text.strip():
+                        raise RuntimeError("The briefing provider returned no text.")
+                    _briefing_cache.update(revision=revision, text=text)
+            event = {"text": text}
+        except Exception as error:
+            event = {"error": str(error)}
+        yield f"data: {json.dumps(event)}\n\n"
         yield "data: [DONE]\n\n"
 
-    return StreamingResponse(generate(), media_type="text/event-stream")
+    # The renderer may have fetched its summary immediately before a run was corrected.
+    return StreamingResponse(generate(), media_type="text/event-stream", headers={
+        "X-RunLog-Briefing-Revision": revision,
+        "Access-Control-Expose-Headers": "X-RunLog-Briefing-Revision",
+    })

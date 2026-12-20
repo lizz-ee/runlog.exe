@@ -7,7 +7,7 @@ Provides fast, zero-AI game state detection:
 - HSV analysis for death screen detection
 
 Usage:
-    from backend.app.alpha.templates import TemplateEngine
+    from .templates import TemplateEngine
     engine = TemplateEngine()
 
     # Check game state
@@ -22,6 +22,7 @@ Usage:
 
 import json
 import logging
+import re
 from pathlib import Path
 
 import cv2
@@ -91,11 +92,12 @@ STATS_TAB = {
 class TemplateEngine:
     """Fast game state detection using pixel checks and template matching."""
 
-    def __init__(self):
+    def __init__(self, *, load_templates: bool = True):
         self._templates = {}
         self._calibration = {}
         self._load_calibration()
-        self._load_templates()
+        if load_templates:
+            self._load_templates()
 
     def _load_calibration(self):
         """Load pixel calibration data from JSON."""
@@ -105,20 +107,25 @@ class TemplateEngine:
             logger.info(f"Loaded {len(self._calibration)} pixel calibration points")
 
     def _load_templates(self):
-        """Load template images for matching."""
+        """Index filenames so detectors only decode templates they actually match."""
         for subdir in ["maps", "banners", "tabs"]:
             template_dir = TEMPLATES_DIR / subdir
             if not template_dir.exists():
                 continue
             for img_path in template_dir.glob("*.jpg"):
                 key = f"{subdir}/{img_path.stem}"
-                img = cv2.imread(str(img_path))
-                if img is not None:
-                    self._templates[key] = img
-                    # Also store grayscale version for faster matching
-                    self._templates[f"{key}_gray"] = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+                self._templates[key] = img_path
 
-        logger.info(f"Loaded {len(self._templates) // 2} template images")
+        logger.info("Indexed %d template images", len(self._templates))
+
+    def _gray_template(self, key):
+        template = self._templates.get(key)
+        if isinstance(template, Path):
+            # Keep the exact BGR-to-gray conversion used when calibrating matches.
+            image = cv2.imread(str(template))
+            template = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image is not None else None
+            self._templates[key] = template
+        return template
 
     # =========================================================================
     # Pixel Color Gates (sub-millisecond)
@@ -149,6 +156,17 @@ class TemplateEngine:
         if crop.size == 0:
             return {"avg_b": 0, "avg_g": 0, "avg_r": 0, "brightness": 0}
 
+        # HUD samples are interleaved 8-bit BGR. Accumulate all channels in
+        # one pass; divide their exact sums using the same denominators as mean().
+        if crop.dtype == np.uint8 and crop.ndim == 3 and crop.shape[2] == 3 and crop.strides[1:] == (3, 1):
+            blue, green, red, _ = cv2.sumElems(crop)
+            pixels = crop.shape[0] * crop.shape[1]
+            return {
+                "avg_b": blue / pixels,
+                "avg_g": green / pixels,
+                "avg_r": red / pixels,
+                "brightness": (blue + green + red) / crop.size,
+            }
         return {
             "avg_b": float(crop[:, :, 0].mean()),
             "avg_g": float(crop[:, :, 1].mean()),
@@ -159,6 +177,18 @@ class TemplateEngine:
     def is_deploy_screen(self, frame: np.ndarray) -> bool:
         """Check if frame is a deployment loading screen (blue or black variant)."""
         h, w = frame.shape[:2]
+
+        # Calibrated flat loading backgrounds can change between game versions.
+        for name, calibration in self._calibration.items():
+            color = calibration.get("color_rgb")
+            position = calibration.get("position")
+            if not name.startswith("deploy_") or not color or not position:
+                continue
+            expected = tuple(reversed(color))
+            positions = [position, (position[0] - 0.15, position[1] - 0.15),
+                         (position[0] + 0.15, position[1] + 0.15)]
+            if all(self._check_pixel(frame, point, expected, tolerance=40) for point in positions):
+                return True
 
         # Check for blue deploy screen (solid blue background)
         center_stats = self._region_color_stats(frame, (0.35, 0.35, 0.65, 0.65))
@@ -278,11 +308,15 @@ class TemplateEngine:
 
         Returns: (matched: bool, confidence: float, location: tuple or None)
         """
-        gray_key = f"{template_key}_gray"
-        if gray_key not in self._templates:
+        template = self._gray_template(template_key)
+        if template is None:
             return False, 0.0, None
 
-        template = self._templates[gray_key]
+        resolution = re.search(r"_(\d+)x(\d+)", template_key)
+        if resolution:
+            scale = min(frame.shape[1] / int(resolution[1]), frame.shape[0] / int(resolution[2]))
+            template = cv2.resize(template, (max(1, round(template.shape[1] * scale)),
+                                             max(1, round(template.shape[0] * scale))))
 
         # Crop frame to region of interest if specified
         if region:
@@ -327,13 +361,16 @@ class TemplateEngine:
                                     scales: list = None) -> tuple:
         """Match template at multiple scales for resolution independence."""
         if scales is None:
-            scales = [0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.4]
+            resolution = re.search(r"_(\d+)x(\d+)", template_key)
+            reference_scale = 1.0
+            if resolution:
+                reference_scale = min(frame.shape[1] / int(resolution[1]),
+                                      frame.shape[0] / int(resolution[2]))
+            scales = [reference_scale * factor for factor in (0.8, 0.9, 1.0, 1.1, 1.2)]
 
-        gray_key = f"{template_key}_gray"
-        if gray_key not in self._templates:
+        template_orig = self._gray_template(template_key)
+        if template_orig is None:
             return False, 0.0, None
-
-        template_orig = self._templates[gray_key]
 
         # Crop frame to region
         if region:
@@ -439,7 +476,7 @@ class TemplateEngine:
         for key in self._templates:
             if "ELIMINATED" in key and not key.endswith("_gray"):
                 matched, conf, _ = self._match_template(
-                    frame, key.replace("banners/", "").replace("_gray", ""),
+                    frame, key,
                     region=(0.20, 0.35, 0.80, 0.60),
                     threshold=0.65
                 )
@@ -448,7 +485,7 @@ class TemplateEngine:
 
             if "EXFILTRATED" in key and not key.endswith("_gray"):
                 matched, conf, _ = self._match_template(
-                    frame, key.replace("banners/", "").replace("_gray", ""),
+                    frame, key,
                     region=(0.20, 0.35, 0.80, 0.60),
                     threshold=0.65
                 )
@@ -643,7 +680,7 @@ def test_on_screenshots():
                 # Match to DB
                 folder_ts = folder.name.replace("run_", "")
                 try:
-                    from backend.app.alpha.data_prep import folder_timestamp_to_db_date
+                    from .data_prep import folder_timestamp_to_db_date
                     db_date = folder_timestamp_to_db_date(folder_ts)
                     db_run = db_runs.get(db_date)
                     if db_run and survived is not None:

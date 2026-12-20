@@ -5,7 +5,7 @@ Uses a MobileNetV2 fine-tuned on 7 Marathon shell classes:
   assassin, destroyer, recon, rook, thief, triage, vandal
 
 Usage:
-    from backend.app.alpha.shell_classifier import ShellClassifier
+    from .shell_classifier import ShellClassifier
 
     classifier = ShellClassifier()
     name, confidence = classifier.predict("path/to/character_crop.jpg")
@@ -65,10 +65,10 @@ class ShellClassifier:
         if not _MODEL_PATH.exists():
             raise FileNotFoundError(
                 f"Shell classifier model not found: {_MODEL_PATH}\n"
-                "Run: python -m backend.app.alpha.train_shell_classifier"
+                "Train from reviewed labels with: python -m app.alpha.train_shell_classifier --manifest labels.json"
             )
 
-        checkpoint = torch.load(_MODEL_PATH, map_location=self._device, weights_only=False)
+        checkpoint = torch.load(_MODEL_PATH, map_location=self._device, weights_only=True)
 
         num_classes = checkpoint["num_classes"]
         self._class_names = checkpoint["class_names"]
@@ -113,7 +113,7 @@ class ShellClassifier:
         img = Image.open(image_path).convert("RGB")
         tensor = _eval_transform(img).unsqueeze(0).to(self._device)
 
-        with torch.no_grad():
+        with torch.inference_mode():
             output = self._model(tensor)
             probs = torch.softmax(output, dim=1)
             confidence, predicted = probs.max(1)
@@ -123,6 +123,13 @@ class ShellClassifier:
 
         logger.debug("Shell prediction: %s (%.3f) from %s", class_name, conf, Path(image_path).name)
         return class_name, conf
+
+    @property
+    def class_names(self) -> list[str]:
+        """Expose the checkpoint vocabulary before accepting a closed-set guess."""
+        if self._model is None:
+            self._load()
+        return list(self._class_names)
 
 
 # ---------------------------------------------------------------------------

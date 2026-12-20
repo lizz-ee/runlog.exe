@@ -251,12 +251,10 @@ _TEMPLATES: dict[tuple[str, bool], list[str]] = {
     ],
     # F-tier
     ("F", True): [
-        "You extracted from {map} in under a minute with almost nothing. Technically a win.",
+        "You extracted from {map}{observed_time}.{observed_eliminations}",
     ],
     ("F", False): [
-        "Eliminated on {map} in under a minute with nothing to show for it.",
-        "Instant wipe on {map}. {minutes} min, no kills, no loot.",
-        "Dead on arrival on {map}. {kills} kills, ${loot} loot in {minutes} min.",
+        "Eliminated on {map}{observed_time}.{observed_eliminations}",
     ],
 }
 
@@ -303,6 +301,15 @@ def generate_summary(stats: dict) -> str:
     weapon = stats.get("primary_weapon", "unknown") or "unknown"
     squad_members = stats.get("squad_members") or []
     squad_size = len(squad_members) + 1 if squad_members else 1
+    # F also follows from the weighted score. It does not imply a sub-minute
+    # run or zero eliminations. Include only the facts available on the card.
+    observed_time = ""
+    if stats.get("duration_seconds") is not None:
+        whole_minutes, seconds = divmod(int(stats["duration_seconds"]), 60)
+        observed_time = f" after {whole_minutes}:{seconds:02d}"
+    observed_eliminations = ""
+    if stats.get("kills") is not None:
+        observed_eliminations = f" You recorded {kills} total elimination{'s' if kills != 1 else ''}."
 
     fmt = dict(
         minutes=minutes,
@@ -315,6 +322,8 @@ def generate_summary(stats: dict) -> str:
         shell=shell,
         weapon=weapon,
         squad_size=squad_size,
+        observed_time=observed_time,
+        observed_eliminations=observed_eliminations,
     )
 
     # Pick base template

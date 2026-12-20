@@ -407,7 +407,11 @@ impl GraphicsCaptureApi {
                 match minimum_update_interval_settings {
                     MinimumUpdateIntervalSettings::Default => (),
                     MinimumUpdateIntervalSettings::Custom(duration) => {
-                        session.SetMinUpdateInterval(duration.into())?;
+                        let requested = duration.into();
+                        session.SetMinUpdateInterval(requested)?;
+                        if session.MinUpdateInterval()? != requested {
+                            return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL).into());
+                        }
                     }
                 }
             } else {
@@ -491,6 +495,10 @@ impl GraphicsCaptureApi {
     #[inline]
     pub fn halt_handle(&self) -> Arc<AtomicBool> {
         self.halt.clone()
+    }
+
+    pub(crate) fn session(&self) -> &GraphicsCaptureSession {
+        self.session.as_ref().expect("active capture session")
     }
 
     /// Check if the Windows Graphics Capture API is supported.

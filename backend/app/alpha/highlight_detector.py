@@ -12,8 +12,9 @@ compatible with the main build's cut_clips() function.
 import logging
 from dataclasses import dataclass
 
-from backend.app.alpha.audio_analyzer import AudioAnalyzer, AudioSegment
-from backend.app.alpha.hud_detector import (
+from ..processing_control import checkpoint
+from .audio_analyzer import AudioAnalyzer, AudioSegment
+from .hud_detector import (
     HUDDetector,
     EVENT_PVP_KILL, EVENT_PVE_KILL, EVENT_DEATH, EVENT_EXTRACTION,
     EVENT_CLOSE_CALL, EVENT_REVIVE, EVENT_COMBAT, EVENT_IDLE,
@@ -72,15 +73,26 @@ class HighlightDetector:
         AudioSegment list for reuse (avoids double extraction).
         """
         # Layer 1: HUD frame scanning
+        checkpoint()
         logger.info("Layer 1: Scanning HUD frames...")
-        hud_events = self.hud.scan_video(video_path, fps=1)
+        from ..review_samples import current_review_samples
+        collector = current_review_samples()
+        if collector is not None:
+            collector.predict_highlights = self._merge_events
+        try:
+            hud_events = self.hud.scan_video(video_path, fps=1)
+        finally:
+            if collector is not None:
+                collector.predict_highlights = None
 
         # Layer 2: Audio analysis (gracefully empty if no audio)
+        checkpoint()
         logger.info("Layer 2: Analyzing audio...")
         audio_segments = self.audio.analyze_video(video_path, audio_path=audio_path)
         self.last_audio_segments = audio_segments  # Expose for reuse
 
         # Merge signals into highlights
+        checkpoint()
         logger.info("Merging HUD + Audio signals...")
         highlights = self._merge_events(hud_events, audio_segments, stats)
 
@@ -204,15 +216,19 @@ class HighlightDetector:
         Merges consecutive frames of the same event into single timestamps.
         """
         timestamps = []
-        prev_ts = -10  # Ensure first match is always added
+        previous_state = None
+        previous_text = None
 
         for event in hud_events:
             if event["state"] == event_type:
                 ts = event["timestamp"]
-                # Merge events within 5 seconds
-                if ts - prev_ts > 5:
+                text = event.get("kill_feed")
+                if previous_state != event_type or (text and text != previous_text):
                     timestamps.append(ts)
-                prev_ts = ts
+                previous_text = text
+            else:
+                previous_text = None
+            previous_state = event["state"]
 
         return timestamps
 
@@ -235,8 +251,7 @@ class HighlightDetector:
 
         Returns list of (start_ts, end_ts, kill_count).
         """
-        pve_kills = [e["timestamp"] for e in hud_events
-                     if e["state"] == EVENT_PVE_KILL]
+        pve_kills = self._find_events(hud_events, EVENT_PVE_KILL)
         if len(pve_kills) < PVE_STREAK_MIN:
             return []
 
@@ -260,7 +275,7 @@ class HighlightDetector:
                          timestamp: int, margin: int = 3) -> bool:
         """Check if any audio segment is active at the given timestamp."""
         for seg in audio_segments:
-            if seg.start_sec - margin <= timestamp <= seg.end_sec + margin:
+            if seg.is_combat and seg.start_sec - margin <= timestamp <= seg.end_sec + margin:
                 return True
         return False
 
@@ -307,13 +322,14 @@ class HighlightDetector:
 
         kept = []
         for h in highlights:
+            checkpoint()
             ts = h["timestamp_seconds"]
             # Check if this overlaps with any already-kept highlight
             overlaps = False
             for k in kept:
                 k_start = k["timestamp_seconds"]
                 k_end = k_start + k["duration_seconds"]
-                if k_start - 3 <= ts <= k_end + 3:
+                if ts <= k_end + 3 and ts + h["duration_seconds"] >= k_start - 3:
                     overlaps = True
                     break
             if not overlaps:

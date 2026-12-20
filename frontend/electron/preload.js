@@ -1,19 +1,38 @@
 const { contextBridge, ipcRenderer } = require('electron')
 
+// A player may mount or remount after a recording transition.
+let matchRecording = false
+const matchListeners = new Set()
+ipcRenderer.on('match-recording', (_event, recording) => {
+  if (typeof recording !== 'boolean') return
+  matchRecording = recording
+  for (const callback of matchListeners) callback(recording)
+})
+
+function subscribe(channel, callback) {
+  if (typeof callback !== 'function') throw new TypeError('A listener callback is required')
+  const listener = (_event, data) => callback(data)
+  ipcRenderer.on(channel, listener)
+  return () => ipcRenderer.removeListener(channel, listener)
+}
+
 contextBridge.exposeInMainWorld('runlog', {
   // Listen for auto-captured screenshots from hotkeys
-  onScreenshotParsed: (callback) => {
-    ipcRenderer.on('screenshot-parsed', (_event, data) => callback(data))
-  },
+  onScreenshotParsed: callback => subscribe('screenshot-parsed', callback),
 
   // Listen for auto-capture events
-  onAutoCaptureEvent: (callback) => {
-    ipcRenderer.on('auto-capture-event', (_event, data) => callback(data))
+  onAutoCaptureEvent: callback => subscribe('auto-capture-event', callback),
+  onMatchRecording: callback => {
+    if (typeof callback !== 'function') throw new TypeError('A listener callback is required')
+    matchListeners.add(callback)
+    callback(matchRecording)
+    return () => { matchListeners.delete(callback) }
   },
 
   // Get API base URL (empty in dev for Vite proxy, http://127.0.0.1:8000 in production)
   // sendSync is acceptable here — called once at startup, value is needed synchronously
   getApiBaseUrl: () => ipcRenderer.sendSync('get-api-base-url'),
+  getApiToken: () => ipcRenderer.sendSync('get-api-token'),
 
   // Window controls
   windowMinimize: () => ipcRenderer.send('window-minimize'),

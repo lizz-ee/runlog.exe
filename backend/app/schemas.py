@@ -1,6 +1,16 @@
 from datetime import datetime
 from typing import Any, Literal, Optional
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+def normalize_map_name(value: str | None) -> str | None:
+    if value is None:
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    from .game_profiles import get_game_profile
+    return next((name for name in get_game_profile()["maps"] if name.casefold() == text.casefold()), text)
 
 
 class LootItem(BaseModel):
@@ -33,8 +43,7 @@ class RunnerOut(BaseModel):
     notes: Optional[str]
     created_at: datetime
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 # --- Weapon ---
@@ -51,8 +60,7 @@ class WeaponOut(BaseModel):
     notes: Optional[str]
     created_at: datetime
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 # --- Loadout ---
@@ -87,52 +95,57 @@ class LoadoutOut(BaseModel):
     screenshot_path: Optional[str]
     created_at: datetime
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 # --- Run ---
 
-class RunCreate(BaseModel):
-    runner_id: Optional[int] = None
-    loadout_id: Optional[int] = None
-    map_name: Optional[str] = None
-    map_variant: Optional[Literal["Day", "Night"]] = None
-    date: Optional[datetime] = None
-    survived: Optional[bool] = None
-    kills: int = 0
-    combatant_eliminations: int = 0
-    runner_eliminations: int = 0
-    deaths: int = 0
-    assists: int = 0
-    crew_revives: int = 0
-    loot_extracted: Optional[list[Any]] = None
-    loot_value_total: float = 0.0
-    duration_seconds: Optional[int] = None
-    squad_size: Optional[int] = None
-    squad_members: Optional[list[str]] = None
-    notes: Optional[str] = None
-    session_id: Optional[int] = None
-
 class RunUpdate(BaseModel):
-    runner_id: Optional[int] = None
-    loadout_id: Optional[int] = None
-    map_name: Optional[str] = None
+    model_config = ConfigDict(extra="forbid")
+
+    shell_name: Optional[str] = Field(default=None, min_length=1, max_length=100)
+    runner_id: Optional[int] = Field(default=None, gt=0)
+    loadout_id: Optional[int] = Field(default=None, gt=0)
+    map_name: Optional[str] = Field(default=None, max_length=100)
     map_variant: Optional[Literal["Day", "Night"]] = None
     date: Optional[datetime] = None
     survived: Optional[bool] = None
-    kills: Optional[int] = None
-    deaths: Optional[int] = None
-    assists: Optional[int] = None
-    crew_revives: Optional[int] = None
+    kills: Optional[int] = Field(default=None, ge=0)
+    combatant_eliminations: Optional[int] = Field(default=None, ge=0)
+    runner_eliminations: Optional[int] = Field(default=None, ge=0)
+    deaths: Optional[int] = Field(default=None, ge=0)
+    assists: Optional[int] = Field(default=None, ge=0)
+    crew_revives: Optional[int] = Field(default=None, ge=0)
     loot_extracted: Optional[list[Any]] = None
-    loot_value_total: Optional[float] = None
-    duration_seconds: Optional[int] = None
-    squad_size: Optional[int] = None
+    loot_value_total: Optional[float] = Field(default=None, allow_inf_nan=False)
+    duration_seconds: Optional[int] = Field(default=None, ge=0)
+    squad_size: Optional[int] = Field(default=None, ge=1, le=3)
     squad_members: Optional[list[str]] = None
     notes: Optional[str] = None
     viewed: Optional[bool] = None
     session_id: Optional[int] = None
+    spawn_point_id: Optional[int] = Field(default=None, gt=0)
+    primary_weapon: Optional[str] = Field(default=None, max_length=100)
+    secondary_weapon: Optional[str] = Field(default=None, max_length=100)
+    starting_loadout_value: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    player_level: Optional[int] = Field(default=None, ge=0)
+    vault_value: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    player_gamertag: Optional[str] = Field(default=None, max_length=100)
+    killed_by: Optional[str] = Field(default=None, max_length=100)
+    killed_by_damage: Optional[int] = Field(default=None, ge=0)
+    killed_by_weapon: Optional[str] = Field(default=None, max_length=100)
+    grade: Optional[Literal["S", "A", "B", "C", "D", "F"]] = None
+    summary: Optional[str] = None
+    is_ranked: Optional[bool] = None
+
+    @field_validator("map_name")
+    @classmethod
+    def normalize_map(cls, value):
+        return normalize_map_name(value)
+
+class RunCreate(RunUpdate):
+    """New runs use the same field validation as explicit corrections."""
+
 
 class RunOut(BaseModel):
     id: int
@@ -142,14 +155,14 @@ class RunOut(BaseModel):
     map_variant: Optional[Literal["Day", "Night"]] = None
     date: datetime
     survived: Optional[bool]
-    kills: int
-    combatant_eliminations: int
-    runner_eliminations: int
-    deaths: int
-    assists: int
-    crew_revives: int
+    kills: Optional[int]
+    combatant_eliminations: Optional[int]
+    runner_eliminations: Optional[int]
+    deaths: Optional[int]
+    assists: Optional[int]
+    crew_revives: Optional[int]
     loot_extracted: Optional[list[Any]]
-    loot_value_total: float
+    loot_value_total: Optional[float] = Field(allow_inf_nan=False)
     duration_seconds: Optional[int]
     squad_size: Optional[int]
     squad_members: Optional[list[str]]
@@ -174,10 +187,16 @@ class RunOut(BaseModel):
     viewed: Optional[bool] = None
     is_favorite: Optional[bool] = None
     is_ranked: Optional[bool] = None
+    game_id: str = "marathon"
+    profile_version: Optional[str] = None
+    capture_mode: Literal["video", "stats"] = "video"
+    capture_source: Optional[str] = None
+    field_evidence: Optional[dict[str, Any]] = None
+    field_overrides: Optional[dict[str, Any]] = None
+    needs_review: bool = False
     created_at: datetime
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class PaginatedRunsResponse(BaseModel):
@@ -198,19 +217,26 @@ class SessionOut(BaseModel):
     notes: Optional[str]
     runs: list[RunOut] = []
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 # --- Spawn Point ---
 
 class SpawnPointCreate(BaseModel):
-    run_id: Optional[int] = None
-    map_name: str
-    spawn_location: Optional[str] = None
-    x: Optional[float] = None
-    y: Optional[float] = None
+    run_id: Optional[int] = Field(default=None, gt=0)
+    map_name: str = Field(min_length=1, max_length=100)
+    spawn_location: Optional[str] = Field(default=None, max_length=200)
+    x: Optional[float] = Field(default=None, ge=0, le=100, allow_inf_nan=False)
+    y: Optional[float] = Field(default=None, ge=0, le=100, allow_inf_nan=False)
     notes: Optional[str] = None
+
+    @field_validator("map_name")
+    @classmethod
+    def normalize_map(cls, value):
+        normalized = normalize_map_name(value)
+        if normalized is None:
+            raise ValueError("Map name cannot be empty")
+        return normalized
 
 class SpawnPointOut(BaseModel):
     id: int
@@ -225,8 +251,7 @@ class SpawnPointOut(BaseModel):
     notes: Optional[str]
     created_at: Optional[datetime] = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class ParsedSpawnScreenshot(BaseModel):
     map_name: Optional[str] = None
@@ -240,16 +265,17 @@ class ParsedSpawnScreenshot(BaseModel):
 
 class ParsedScreenshot(BaseModel):
     survived: Optional[bool] = None
-    kills: int = 0
-    combatant_eliminations: int = 0
-    runner_eliminations: int = 0
-    deaths: int = 0
-    assists: int = 0
+    kills: Optional[int] = None
+    combatant_eliminations: Optional[int] = None
+    runner_eliminations: Optional[int] = None
+    deaths: Optional[int] = None
+    crew_revives: Optional[int] = Field(default=None, ge=0)
+    assists: Optional[int] = None
     map_name: Optional[str] = None
     map_variant: Optional[Literal["Day", "Night"]] = None
     duration_seconds: Optional[int] = None
     loot_extracted: Optional[list[Any]] = None
-    loot_value_total: float = 0.0
+    loot_value_total: Optional[float] = Field(default=None, allow_inf_nan=False)
     runner_name: Optional[str] = None
     primary_weapon: Optional[str] = None
     secondary_weapon: Optional[str] = None
@@ -268,16 +294,30 @@ class MapTime(BaseModel):
 
 class OverviewStats(BaseModel):
     total_runs: int = 0
+    known_loot: int = 0
+    known_time: int = 0
+    known_pve_kills: int = 0
+    known_runner_kills: int = 0
+    known_deaths: int = 0
+    known_revives: int = 0
     total_survived: int = 0
     survival_rate: float = 0.0
     total_kills: int = 0
+    total_pve_kills: int = 0
+    total_pvp_kills: int = 0
     total_deaths: int = 0
     total_assists: int = 0
     total_revives: int = 0
     kd_ratio: float = 0.0
+    known_kd_samples: int = 0
     total_loot_value: float = 0.0
     avg_kills_per_run: float = 0.0
     avg_loot_per_run: float = 0.0
+    best_loot: Optional[float] = None
+    worst_loot: Optional[float] = None
+    longest_run: Optional[int] = None
+    shortest_run: Optional[int] = None
+    known_outcomes: int = 0
     favorite_map: Optional[str] = None
     favorite_runner: Optional[str] = None
     favorite_shell: Optional[str] = None

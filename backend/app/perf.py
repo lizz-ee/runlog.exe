@@ -1,18 +1,9 @@
-"""
-perf.py — Windows process/thread QoS helpers for keeping runlog's background
-work (live OCR, Phase 1/2 stats + video processing, helper ffmpeg processes)
-OFF the game's performance cores.
+"""Windows scheduling hints for background recognition and media processing.
 
-Mirrors how OBS/ShadowPlay keep capture overhead invisible: the game keeps the
-P-cores; everything runlog does is marked background (EcoQoS → E-cores) and
-below-normal priority so it only ever yields TO the game, never competes with it.
-
-Every function here is a safe no-op on non-Windows and on CPUs / OS builds that
-lack the power-throttling APIs. They only ever *lower* runlog's own priority —
-they can never touch the game. Below-normal priority is self-regulating: a
-background thread still runs at full speed when nothing else wants the core
-(e.g. processing a run after the game has closed), and steps aside the moment
-the game needs it.
+Lower priority yields CPU time to higher-priority work. EcoQoS asks Windows to
+prefer efficient execution when the hardware and operating system support it.
+The scheduler chooses the available cores, and measured workload still determines
+game impact. Unsupported scheduling hints leave the processing job usable.
 """
 
 from __future__ import annotations
@@ -20,6 +11,8 @@ from __future__ import annotations
 import ctypes
 import os
 import sys
+from ctypes import wintypes
+from functools import lru_cache
 
 _IS_WIN = sys.platform == "win32"
 
@@ -52,13 +45,38 @@ class _PowerThrottlingState(ctypes.Structure):
     ]
 
 
+@lru_cache(maxsize=1)
+def _kernel32():
+    """Declare pointer-sized handles once for the 64-bit Windows ABI."""
+    library = ctypes.WinDLL("kernel32", use_last_error=True)
+    signatures = {
+        "GetCurrentThread": ([], wintypes.HANDLE),
+        "SetThreadPriority": ([wintypes.HANDLE, ctypes.c_int], wintypes.BOOL),
+        "SetThreadInformation": ([wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD], wintypes.BOOL),
+        "OpenProcess": ([wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE),
+        "SetPriorityClass": ([wintypes.HANDLE, wintypes.DWORD], wintypes.BOOL),
+        "SetProcessInformation": ([wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD], wintypes.BOOL),
+        "CloseHandle": ([wintypes.HANDLE], wintypes.BOOL),
+        "CreateToolhelp32Snapshot": ([wintypes.DWORD, wintypes.DWORD], wintypes.HANDLE),
+        "Process32FirstW": ([wintypes.HANDLE, ctypes.c_void_p], wintypes.BOOL),
+        "Process32NextW": ([wintypes.HANDLE, ctypes.c_void_p], wintypes.BOOL),
+        "CreateFileW": ([wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE], wintypes.HANDLE),
+        "DeviceIoControl": ([wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p], wintypes.BOOL),
+    }
+    for name, (arguments, result) in signatures.items():
+        function = getattr(library, name)
+        function.argtypes = arguments
+        function.restype = result
+    return library
+
+
 def set_thread_eco_qos() -> None:
     """Mark the CURRENT thread as EcoQoS + below-normal priority. Call at the top
     of any long-lived background worker (live OCR loop, P1/P2 pool threads)."""
     if not _IS_WIN:
         return
     try:
-        k32 = ctypes.windll.kernel32
+        k32 = _kernel32()
         h = k32.GetCurrentThread()
         k32.SetThreadPriority(h, _THREAD_PRIORITY_BELOW_NORMAL)
         state = _PowerThrottlingState(_POWER_THROTTLING_VERSION, _EXECUTION_SPEED, _EXECUTION_SPEED)
@@ -81,15 +99,15 @@ def set_pid_background(pid: int) -> bool:
     if not _IS_WIN or not pid:
         return False
     try:
-        k32 = ctypes.windll.kernel32
+        k32 = _kernel32()
         h = k32.OpenProcess(_PROCESS_SET_INFORMATION, False, int(pid))
         if not h:
             return False
         try:
-            k32.SetPriorityClass(h, IDLE_PRIORITY_CLASS)
+            changed = bool(k32.SetPriorityClass(h, IDLE_PRIORITY_CLASS))
             state = _PowerThrottlingState(_POWER_THROTTLING_VERSION, _EXECUTION_SPEED, _EXECUTION_SPEED)
             k32.SetProcessInformation(h, _PROCESS_POWER_THROTTLING, ctypes.byref(state), ctypes.sizeof(state))
-            return True
+            return changed
         finally:
             k32.CloseHandle(h)
     except Exception:
@@ -107,7 +125,7 @@ def _iter_child_pids(parent_pid: int, image_names):
     if not _IS_WIN:
         return
     TH32CS_SNAPPROCESS = 0x2
-    k32 = ctypes.windll.kernel32
+    k32 = _kernel32()
 
     class PROCESSENTRY32W(ctypes.Structure):
         _fields_ = [("dwSize", ctypes.c_uint32), ("cntUsage", ctypes.c_uint32),
@@ -117,7 +135,7 @@ def _iter_child_pids(parent_pid: int, image_names):
                     ("dwFlags", ctypes.c_uint32), ("szExeFile", ctypes.c_wchar * 260)]
 
     snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-    if not snap or snap == -1:
+    if not snap or snap == ctypes.c_void_p(-1).value:
         return
     try:
         entry = PROCESSENTRY32W()
@@ -134,7 +152,8 @@ def _iter_child_pids(parent_pid: int, image_names):
 
 
 def background_inflight_decoders(parent_pid: int,
-                                 image_names=("ffmpeg.exe", "ffprobe.exe")) -> int:
+                                 image_names=("ffmpeg.exe", "ffprobe.exe"),
+                                 exclude_pids=()) -> int:
     """Drop any in-flight ffmpeg/ffprobe children of parent_pid to background
     priority (called when a match starts). Returns how many were re-prioritized."""
     if not _IS_WIN:
@@ -142,6 +161,8 @@ def background_inflight_decoders(parent_pid: int,
     names = {n.lower() for n in image_names}
     count = 0
     for pid in _iter_child_pids(int(parent_pid), names):
+        if pid in exclude_pids:
+            continue
         if set_pid_background(pid):
             count += 1
     return count
@@ -177,9 +198,8 @@ def storage_incurs_seek_penalty(path: str):
             _fields_ = [("Version", ctypes.c_uint32), ("Size", ctypes.c_uint32),
                         ("IncursSeekPenalty", ctypes.c_ubyte)]
 
-        k32 = ctypes.windll.kernel32
-        k32.CreateFileW.restype = ctypes.c_void_p
-        h = k32.CreateFileW(f"\\\\.\\{drive}", GENERIC_READ, FILE_SHARE_RW, None,
+        k32 = _kernel32()
+        h = k32.CreateFileW(rf"\\.\{drive}", GENERIC_READ, FILE_SHARE_RW, None,
                             OPEN_EXISTING, 0, None)
         if not h or h == INVALID:
             return None

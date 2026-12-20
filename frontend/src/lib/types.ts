@@ -29,20 +29,26 @@ export interface Loadout {
 
 export interface Run {
   id: number
+  game_id?: string
+  profile_version?: string | null
+  capture_mode?: 'video' | 'stats'
+  needs_review?: boolean
+  field_evidence?: Record<string, FieldEvidence> | null
+  field_overrides?: Record<string, unknown> | null
   runner_id: number | null
   loadout_id: number | null
   map_name: string | null
   map_variant: 'Day' | 'Night' | null
   date: string
   survived: boolean | null
-  kills: number
-  combatant_eliminations: number
-  runner_eliminations: number
-  deaths: number
-  assists: number
-  crew_revives: number
+  kills: number | null
+  combatant_eliminations: number | null
+  runner_eliminations: number | null
+  deaths: number | null
+  assists: number | null
+  crew_revives: number | null
   loot_extracted: LootItem[] | null
-  loot_value_total: number
+  loot_value_total: number | null
   duration_seconds: number | null
   squad_size: number | null
   squad_members: string[] | null
@@ -68,6 +74,28 @@ export interface Run {
   is_favorite: boolean | null
   is_ranked: boolean | null
   created_at: string
+}
+
+export interface FieldEvidence {
+  observations?: FieldEvidence[]
+  value?: unknown
+  status?: string
+  confidence?: number | null
+  method?: string | null
+  raw_text?: string | null
+  image_path?: string | null
+  bbox?: number[] | null
+  source_seconds?: number | null
+}
+
+export interface CaptureProfile {
+  id: string
+  version: string
+  name: string
+  shells: string[]
+  shell_release_dates?: Record<string, string>
+  regions: Record<string, [number, number, number, number]>
+  stat_labels?: Record<string, string[]>
 }
 
 export interface PaginatedRuns {
@@ -118,7 +146,15 @@ export interface MapTime {
 
 export interface OverviewStats {
   total_runs: number
+  known_loot: number
+  known_time: number
+  known_pve_kills: number
+  known_runner_kills: number
+  known_deaths: number
+  known_revives: number
   total_survived: number
+  known_outcomes: number
+  known_kd_samples: number
   survival_rate: number
   total_kills: number
   total_deaths: number
@@ -136,10 +172,22 @@ export interface OverviewStats {
   favorite_squad_mate_runs: number
   total_time_seconds: number
   time_by_map: MapTime[]
+  total_pve_kills?: number | null
+  total_pvp_kills?: number | null
+  best_loot?: number | null
+  worst_loot?: number | null
 }
 
 export interface MapStats {
   map: string
+  known_outcomes: number
+  known_kd_samples: number
+  known_time: number
+  known_loot: number
+  known_runner_kills: number
+  known_pve_kills: number
+  known_deaths: number
+  known_revives: number
   runs: number
   survived: number
   kills: number
@@ -152,6 +200,14 @@ export interface MapStats {
   kd: number
   avg_loot: number
   avg_time: number
+  total_revives?: number | null
+  longest_run?: number | null
+  shortest_run?: number | null
+  favorite_shell?: string | null
+  favorite_weapon?: string | null
+  favorite_squad_mate?: string | null
+  best_loot?: number | null
+  worst_loot?: number | null
 }
 
 export interface TrendData {
@@ -199,6 +255,7 @@ export interface SpawnHeatmapEntry {
   avg_time: number | null
   fav_weapon: string | null
   fav_shell: string | null
+  current_streak?: number
 }
 
 export interface SpawnHeatmap {
@@ -208,13 +265,18 @@ export interface SpawnHeatmap {
 }
 
 export interface CaptureStatus {
+  tracking_mode?: 'video' | 'stats'
+  game_id?: string
+  profile_version?: string
   active: boolean
   recording: boolean
   recording_seconds: number
   recording_path: string | null
-  recording_state?: 'idle' | 'starting' | 'recording' | 'stopping' | 'failed'
-  recording_backend?: 'none' | 'media_foundation' | 'direct_nvenc'
-  recording_health?: 'idle' | 'starting' | 'healthy' | 'degraded' | 'stalled'
+  recording_state?: 'idle' | 'starting' | 'recording' | 'stopping' | 'failed' | 'tracking'
+  recording_backend?: 'none' | 'media_foundation' | 'direct_nvenc' | 'stats'
+  recording_health?: 'idle' | 'starting' | 'healthy' | 'degraded' | 'stalled' | 'recovering'
+  recording_recoveries?: number
+  capture_warning?: string | null
   recording_capture_fps?: number
   recording_submitted_fps?: number
   recording_capture_fps_recent?: number
@@ -234,7 +296,10 @@ export interface CaptureStatus {
   audio_capture_path?: string | null
   audio_capture_error?: string | null
   capture_resolution: string | null
+  wgc_delivery_cap_fps?: number | null
+  wgc_delivery_mode?: 'adaptive' | 'fixed' | 'system' | null
   has_frame: boolean
+  preview_sequence?: number
   window_found: boolean
   last_detection: string | null
   detection_count: number
@@ -253,6 +318,8 @@ export interface CaptureStatus {
 export interface ProcessingItem {
   file: string
   status: string
+  paused_for_gameplay?: boolean
+  paused_phase?: 'p1' | 'p2' | null
   run_id: number | null
   duration_seconds: number | null
   created_at: string | null
@@ -323,6 +390,14 @@ export interface ShellStats {
   runner_id: number
   runner_name: string
   runs: number
+  known_outcomes: number
+  known_loot: number
+  known_time: number
+  known_runner_kills: number
+  known_pve_kills: number
+  known_deaths: number
+  known_revives: number
+  known_kd_samples: number
   survived: number
   kills: number
   pve_kills: number

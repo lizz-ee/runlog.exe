@@ -2,7 +2,8 @@ import { useEffect } from 'react'
 import { useStore } from '../lib/store'
 
 export default function Toasts() {
-  const { toasts, removeToast } = useStore()
+  const toasts = useStore(state => state.toasts)
+  const removeToast = useStore(state => state.removeToast)
 
   useEffect(() => {
     if (!toasts.length) return

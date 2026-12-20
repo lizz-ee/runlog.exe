@@ -16,35 +16,36 @@ const RUNNER_IMAGES = [runner1Img, runner2Img, runner3Img, runner4Img, runner5Im
 interface SquadMate {
   gamertag: string
   runs: number
-  survived: number
-  survival_rate: number
-  survival_diff: number
-  pve_kills: number
-  pvp_kills: number
-  kills: number
-  deaths: number
-  revives: number
-  kd: number
-  loot: number
-  avg_loot: number
-  avg_kills: number
-  avg_time: number
-  time: number
+  known_outcomes: number
+  known_kd_samples: number
+  survived: number | null
+  survival_rate: number | null
+  pve_kills: number | null
+  pvp_kills: number | null
+  deaths: number | null
+  revives: number | null
+  kd: number | null
+  loot: number | null
+  avg_loot: number | null
+  avg_time: number | null
+  time: number | null
 }
 
 export default function Squad() {
   const [mates, setMates] = useState<SquadMate[]>([])
   const [selected, setSelected] = useState<string | null>(null)
 
-  const { captureStatus } = useStore()
-  const lastRunId = captureStatus?.last_result?.run_id
-  const doneCount = captureStatus?.processing_items?.filter(i => i.status === 'done').length ?? 0
+  const lastRunId = useStore(state => state.captureStatus?.last_result?.run_id)
+  const doneCount = useStore(state => state.captureStatus?.processing_items?.filter(i => i.status === 'done').length ?? 0)
 
   useEffect(() => {
+    let active = true
     getSquadStats(7).then((data) => {
+      if (!active) return
       setMates(data)
-      if (!selected && data.length > 0) setSelected(data[0].gamertag)
+      setSelected(previous => data.some((mate: SquadMate) => mate.gamertag === previous) ? previous : data[0]?.gamertag ?? null)
     }).catch((e) => console.error('[Squad] fetch squad stats failed:', e))
+    return () => { active = false }
   }, [lastRunId, doneCount])
 
   const selectedMate = mates.find((m) => m.gamertag === selected)
@@ -107,17 +108,18 @@ export default function Squad() {
       {/* Selected mate stats */}
       {selectedMate && (
         <>
+          <p className="label-tag text-m-text-muted">YOUR STATS WHEN PLAYING WITH {selectedMate.gamertag}</p>
           {/* Hero stats */}
           <div className="grid grid-cols-5 gap-[1px] bg-m-border">
             <StatBlock label="RUNS" value={String(selectedMate.runs)} accent />
             <StatBlock
               label="SURVIVAL RATE"
-              value={`${selectedMate.survival_rate}%`}
-              color={selectedMate.survival_rate >= 50 ? 'green' : 'red'}
+              value={selectedMate.survival_rate == null ? '—' : `${selectedMate.survival_rate}%`}
+              color={selectedMate.survival_rate == null ? undefined : selectedMate.survival_rate >= 50 ? 'green' : 'red'}
             />
-            <StatBlock label="K/D" value={selectedMate.kd.toFixed(2)} color={selectedMate.kd >= 1 ? 'green' : 'red'} />
-            <StatBlock label="AVG LOOT" value={`$${selectedMate.avg_loot.toLocaleString()}`} color="yellow" />
-            <StatBlock label="TOTAL TIME" value={formatDuration(selectedMate.time)} color="cyan" />
+            <StatBlock label="K/D" value={selectedMate.kd?.toFixed(2) ?? '—'} color={selectedMate.kd == null ? undefined : selectedMate.kd >= 1 ? 'green' : 'red'} />
+            <StatBlock label="AVG LOOT" value={currency(selectedMate.avg_loot)} color="yellow" />
+            <StatBlock label="TOTAL TIME" value={selectedMate.time == null ? '—' : formatDuration(selectedMate.time)} color="cyan" />
           </div>
 
           {/* Detail columns — COMBAT, ECONOMY, OPERATIONS */}
@@ -127,10 +129,10 @@ export default function Squad() {
                 <p className="label-tag text-m-green">COMBAT</p>
               </div>
               <div className="divide-y divide-m-border">
-                <ColStat label="PVE KILLS" value={String(selectedMate.pve_kills)} color="green" />
-                <ColStat label="RUNNER KILLS" value={String(selectedMate.pvp_kills)} color="cyan" />
-                <ColStat label="DEATHS" value={String(selectedMate.deaths)} color={selectedMate.deaths > 0 ? 'red' : undefined} />
-                <ColStat label="REVIVES" value={String(selectedMate.revives)} color={selectedMate.revives > 0 ? 'green' : undefined} />
+                <ColStat label="PVE KILLS" value={String(selectedMate.pve_kills ?? '—')} color="green" />
+                <ColStat label="RUNNER KILLS" value={String(selectedMate.pvp_kills ?? '—')} color="cyan" />
+                <ColStat label="DEATHS" value={String(selectedMate.deaths ?? '—')} color={selectedMate.deaths ? 'red' : undefined} />
+                <ColStat label="REVIVES" value={String(selectedMate.revives ?? '—')} color={selectedMate.revives ? 'green' : undefined} />
               </div>
             </div>
             <div className="bg-m-card">
@@ -138,9 +140,9 @@ export default function Squad() {
                 <p className="label-tag text-m-green">ECONOMY</p>
               </div>
               <div className="divide-y divide-m-border">
-                <ColStat label="TOTAL LOOT" value={`$${selectedMate.loot.toLocaleString()}`} color="yellow" />
-                <ColStat label="AVG LOOT/RUN" value={`$${selectedMate.avg_loot.toLocaleString()}`} color="yellow" />
-                <ColStat label="EXFILTRATED" value={String(selectedMate.survived)} color="green" />
+                <ColStat label="TOTAL LOOT" value={currency(selectedMate.loot)} color="yellow" />
+                <ColStat label="AVG LOOT/RUN" value={currency(selectedMate.avg_loot)} color="yellow" />
+                <ColStat label="EXFILTRATED" value={selectedMate.survived == null ? '—' : `${selectedMate.survived}/${selectedMate.known_outcomes}`} color="green" />
               </div>
             </div>
             <div className="bg-m-card">
@@ -149,8 +151,8 @@ export default function Squad() {
               </div>
               <div className="divide-y divide-m-border">
                 <ColStat label="RUNS TOGETHER" value={String(selectedMate.runs)} />
-                <ColStat label="AVG RUN TIME" value={formatTime(selectedMate.avg_time)} color="cyan" />
-                <ColStat label="TOTAL TIME" value={formatDuration(selectedMate.time)} color="cyan" />
+                <ColStat label="AVG RUN TIME" value={selectedMate.avg_time == null ? '—' : formatTime(selectedMate.avg_time)} color="cyan" />
+                <ColStat label="TOTAL TIME" value={selectedMate.time == null ? '—' : formatDuration(selectedMate.time)} color="cyan" />
               </div>
             </div>
           </div>
@@ -168,6 +170,7 @@ function SquadCard({ mate, rank, isSelected, onClick }: {
   const rankStr = String(rank).padStart(2, '0')
   const [hovered, setHovered] = useState(false)
   const active = isSelected || hovered
+  const survivalColor = mate.survival_rate == null ? 'text-m-text-muted' : mate.survival_rate >= 50 ? 'text-[#c8ff00]' : 'text-red-400'
 
   // Rarity colors based on rank: 1=gold, 2=purple, 3=blue, 4=green, 5-7=gray
   const rarityColor = rank === 1 ? '#FFD700' : rank === 2 ? '#A855F7' : rank === 3 ? '#3B82F6' : rank === 4 ? '#22C55E' : '#888888'
@@ -223,7 +226,7 @@ function SquadCard({ mate, rank, isSelected, onClick }: {
           <div className="w-1 h-1 rounded-full transition-all duration-300"
             style={isSelected
               ? { backgroundColor: rarityColor, boxShadow: `0 0 6px ${rarityColor}CC` }
-              : { backgroundColor: mate.survival_rate >= 50 ? `${rarityColor}4D` : 'rgba(239,68,68,0.3)' }
+              : { backgroundColor: mate.survival_rate == null ? '#666' : mate.survival_rate >= 50 ? `${rarityColor}4D` : 'rgba(239,68,68,0.3)' }
             } />
           <span className="text-[7px] tracking-[0.2em] transition-colors duration-300"
             style={{ color: `${rarityColor}${active ? '99' : '26'}` }}>
@@ -264,10 +267,8 @@ function SquadCard({ mate, rank, isSelected, onClick }: {
         {/* Stats — same as ShellCard: runs + surv% inline */}
         <div className="flex gap-3 mt-1">
           <span className="text-[8px] font-mono text-m-text-muted">{mate.runs} RUNS</span>
-          <span className={`text-[8px] font-mono ${
-            mate.survival_rate >= 50 ? 'text-[#c8ff00]' : 'text-red-400'
-          }`}>
-            {mate.survival_rate}%
+          <span className={`text-[8px] font-mono ${survivalColor}`}>
+            {mate.survival_rate == null ? '—' : `${mate.survival_rate}%`}
           </span>
         </div>
 
@@ -275,9 +276,9 @@ function SquadCard({ mate, rank, isSelected, onClick }: {
         <div className="w-full h-[3px] bg-[#ffffff05] rounded-full overflow-hidden mt-1.5">
           <div
             className={`h-full rounded-full transition-all duration-500 ${
-              mate.survival_rate >= 50 ? 'bg-[#c8ff00]/40' : 'bg-red-400/40'
+              (mate.survival_rate ?? 0) >= 50 ? 'bg-[#c8ff00]/40' : 'bg-red-400/40'
             }`}
-            style={{ width: `${Math.max(3, mate.survival_rate)}%` }}
+            style={{ width: `${mate.survival_rate ?? 0}%` }}
           />
         </div>
       </div>
@@ -287,6 +288,10 @@ function SquadCard({ mate, rank, isSelected, onClick }: {
 }
 
 /* ── Shared stat components ── */
+
+function currency(value: number | null) {
+  return value == null ? '—' : `$${value.toLocaleString()}`
+}
 
 function StatBlock({ label, value, color, accent: _accent }: { label: string; value: string; color?: 'green' | 'red' | 'yellow' | 'cyan'; accent?: boolean }) {
   const colorClass = { green: 'text-m-green', red: 'text-m-red', yellow: 'text-m-yellow', cyan: 'text-m-cyan' }[color as string] ?? 'text-m-text'

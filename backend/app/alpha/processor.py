@@ -10,7 +10,7 @@ interface as video_processor.py's Claude calls but uses local detection:
   - Template-based summaries
 
 Usage:
-    from backend.app.alpha.processor import AlphaProcessor
+    from .processor import AlphaProcessor
     proc = AlphaProcessor()
 
     # Phase 1: Extract stats from screenshots
@@ -20,24 +20,70 @@ Usage:
     phase2 = proc.process_phase2(stats)
 """
 
+import hashlib
 import json
 import logging
 import sys
 from pathlib import Path
+from contextlib import closing
 
 import cv2
 import numpy as np
 from PIL import Image
 
-from backend.app.alpha.grading import calculate_grade, generate_summary
-from backend.app.alpha.ocr_pipeline import AlphaOCR
-from backend.app.alpha.shell_classifier import ShellClassifier
-from backend.app.alpha.templates import TemplateEngine
+from ..phase1_control import checkpoint
+from .grading import calculate_grade, generate_summary
+from .ocr_pipeline import AlphaOCR, field_evidence, scorecard_reader
+from .templates import TemplateEngine
 
 logger = logging.getLogger(__name__)
 
 # Default confidence threshold for hybrid fallback
 DEFAULT_CONFIDENCE_THRESHOLD = 0.8
+
+
+def _open_capture_image(path: Path, seen: set[bytes] | None = None) -> Image.Image | None:
+    """Decode an individual capture and preserve its filename for review."""
+    checkpoint()
+    try:
+        with path.open("rb") as stream:
+            if seen is not None:
+                fingerprint = hashlib.file_digest(stream, "sha256").digest()
+                if fingerprint in seen:
+                    return None
+                stream.seek(0)
+            image = Image.open(stream)
+            try:
+                image.load()
+            except BaseException:
+                image.close()
+                raise
+            image.filename = str(path)
+            if seen is not None:
+                seen.add(fingerprint)
+            return image
+    except (OSError, Image.DecompressionBombError) as exc:
+        logger.warning("Skipping unreadable screenshot %s: %s", path.name, exc)
+        return None
+
+
+def _merge_field_evidence(target, incoming):
+    """A later unreadable screenshot cannot erase an earlier observed source."""
+    for field, source in incoming.items():
+        if source.get("value") is not None or field not in target:
+            target[field] = source
+
+
+def _configured_player_tag():
+    try:
+        from ..api.settings_api import get_config_value
+        tag = get_config_value("player_gamertag")
+        if isinstance(tag, str):
+            return tag.strip() or None
+        return None
+    except Exception:
+        logger.debug("Saved player identity unavailable", exc_info=True)
+        return None
 
 
 class AlphaProcessor:
@@ -48,11 +94,24 @@ class AlphaProcessor:
     Uses template matching + OCR + rule-based grading.
     """
 
-    def __init__(self):
-        self.engine = TemplateEngine()
-        self.ocr = AlphaOCR()
-        self.shell_classifier = ShellClassifier()
+    def __init__(self, game_id: str = "marathon", allow_heavy_ocr: bool | None = None):
+        self._engine = None
+        self.ocr = AlphaOCR(game_id=game_id, allow_heavy_ocr=allow_heavy_ocr)
+        self.profile = self.ocr.profile
+        self.shell_classifier = None
         logger.info("AlphaProcessor initialized (Claude-free mode)")
+
+    @property
+    def engine(self):
+        """Load template assets only when an image actually needs template matching."""
+        if self._engine is None:
+            checkpoint()
+            self._engine = TemplateEngine()
+        return self._engine
+
+    @engine.setter
+    def engine(self, value):
+        self._engine = value
 
     # =========================================================================
     # Phase 1: Stat Extraction (replaces Claude Calls 1A, 2A, 3A, 2)
@@ -113,34 +172,57 @@ class AlphaProcessor:
             "loadout_tab_found": False,
         }
         confidence = {}
+        evidence = {}
 
         # --- Call 1A: Loadout & Identity (deploy + readyup screenshots) ---
         loadout_data = self._extract_loadout(ss_dir)
         conf = loadout_data.pop("_confidence", {})
+        _merge_field_evidence(evidence, loadout_data.pop("field_evidence", {}))
         result.update(loadout_data)
         confidence.update(conf)
 
         # --- Call 2A: Shell ID (character crop from readyup screenshots) ---
         shell_data = self._extract_shell(ss_dir)
         conf = shell_data.pop("_confidence", {})
+        _merge_field_evidence(evidence, shell_data.pop("field_evidence", {}))
         result.update(shell_data)
         confidence.update(conf)
 
         # --- Call 3A: Spawn Coordinates (deploy screenshots) ---
         coords_data = self._extract_coordinates(ss_dir)
         conf = coords_data.pop("_confidence", {})
+        _merge_field_evidence(evidence, coords_data.pop("field_evidence", {}))
         result.update(coords_data)
         confidence.update(conf)
 
         # --- Call 2: End Stats (stats + endgame screenshots) ---
-        stats_data = self._extract_stats(ss_dir)
+        configured_tag = _configured_player_tag()
+        readyup_tag = result.get("player_gamertag")
+        disputed_identity = None
+        if configured_tag and readyup_tag and configured_tag.casefold() != readyup_tag.strip().casefold():
+            # Keep the ready-up pixels for review. Only the target player's
+            # matching scoreboard heading can establish a full observed identity.
+            disputed_identity = evidence.get("player_gamertag") or field_evidence(
+                readyup_tag, method="readyup_ocr")
+            result["player_gamertag"] = None
+            confidence.pop("player_gamertag", None)
+            evidence["player_gamertag"] = field_evidence(method="readyup_identity_mismatch", status="conflict")
+            evidence["player_gamertag"]["observations"] = [disputed_identity]
+        with scorecard_reader():
+            stats_data = self._extract_stats(ss_dir, configured_tag or readyup_tag)
         conf = stats_data.pop("_confidence", {})
+        _merge_field_evidence(evidence, stats_data.pop("field_evidence", {}))
         result.update(stats_data)
         confidence.update(conf)
+        if disputed_identity is not None and result.get("player_gamertag") is not None:
+            source = evidence["player_gamertag"]
+            source["observations"] = [disputed_identity, *source.get("observations", [source.copy()])]
 
         # --- Derive fields ---
         if result["survived"] is not None:
             result["deaths"] = 0 if result["survived"] else 1
+            evidence["deaths"] = {**evidence.get("survived", {}), "value": result["deaths"],
+                                  "method": "terminal_outcome", "status": "observed"}
 
         # --- Build confidence report ---
         # Fields that matter for hybrid gate (skip metadata fields)
@@ -156,12 +238,27 @@ class AlphaProcessor:
                 score = confidence.get(field, 0.0)
                 if score < DEFAULT_CONFIDENCE_THRESHOLD:
                     low_conf.append(field)
-            elif field in ("survived", "kills", "duration_seconds"):
-                # Critical fields that are None = definitely low confidence
+            else:
                 low_conf.append(field)
 
         result["_confidence"] = confidence
         result["_low_confidence_fields"] = low_conf
+        unsupported = {"is_ranked", "squad_members", "killed_by", "killed_by_weapon",
+                       "killed_by_damage", "damage_contributors"}
+        for field, value in result.items():
+            if field.startswith("_") or field.endswith("_found"):
+                continue
+            evidence.setdefault(field, field_evidence(
+                value, method="local_extractor" if value is not None else "unreadable",
+                status="unsupported" if field in unsupported and value is None else None,
+            ))
+        result["game_id"] = self.profile["id"]
+        result["profile_version"] = self.profile["version"]
+        result["field_evidence"] = evidence
+        required = self.profile.get("required_fields", ["survived", "kills", "duration_seconds"])
+        result["needs_review"] = any(result.get(field) is None
+                                   or confidence.get(field, 0.0) < DEFAULT_CONFIDENCE_THRESHOLD
+                                   for field in required)
         logger.info(
             f"Phase 1 complete: {len(confidence)} fields scored, "
             f"{len(low_conf)} below threshold ({DEFAULT_CONFIDENCE_THRESHOLD})"
@@ -175,6 +272,7 @@ class AlphaProcessor:
         """Extract loadout info from readyup and deploy screenshots (Call 1A)."""
         extracted = {}
         confidence = {}
+        evidence = {}
 
         # --- Map name from deploy screenshots ---
         for name in ["deploy.jpg", "deploy_1.jpg", "deploy_2.jpg", "deploy_3.jpg"]:
@@ -182,59 +280,73 @@ class AlphaProcessor:
             if not path.exists():
                 continue
 
-            frame = cv2.imread(str(path))
-            if frame is None:
+            img = _open_capture_image(path)
+            if img is None:
                 continue
-
-            # Template match first (fastest, high confidence)
-            map_name = self.engine.detect_map_name(frame)
-            if map_name:
-                extracted["map_name"] = map_name
-                confidence["map_name"] = 0.95
-                break
-
-            # OCR fallback
-            img = Image.open(path)
-            map_data = self.ocr.read_map_name(img)
+            with closing(img):
+                map_data = self.ocr.read_map_name(img)
             if map_data.get("map_name"):
                 extracted["map_name"] = map_data["map_name"]
                 confidence.update(map_data.get("_confidence", {}))
+                evidence.update(map_data.get("field_evidence", {}))
                 break
 
+            checkpoint()
+            frame = cv2.imread(str(path))
+            if frame is not None:
+                engine = self.engine
+                checkpoint()
+                map_name = engine.detect_map_name(frame)
+                if map_name:
+                    extracted["map_name"] = map_name
+                    confidence["map_name"] = 0.85
+                    evidence["map_name"] = field_evidence(map_name, method="template_map_name", image_path=str(path))
+                    break
+
         # --- Readyup screen info ---
-        for name in ["readyup.jpg", "readyup_1.jpg", "readyup_2.jpg"]:
+        for name in ["deploying.jpg", "run.jpg", "readyup_3.jpg", "readyup_2.jpg", "readyup_1.jpg", "readyup.jpg"]:
             path = ss_dir / name
             if not path.exists():
                 continue
 
-            img = Image.open(path)
-            readyup_data = self.ocr.read_readyup(img)
+            img = _open_capture_image(path)
+            if img is None:
+                continue
+            with closing(img):
+                readyup_data = self.ocr.read_readyup(img)
             readyup_conf = readyup_data.pop("_confidence", {})
-
-            if readyup_data.get("player_gamertag"):
-                extracted["player_gamertag"] = readyup_data["player_gamertag"]
-                if "player_gamertag" in readyup_conf:
-                    confidence["player_gamertag"] = readyup_conf["player_gamertag"]
-            if readyup_data.get("loadout_value") is not None:
-                extracted["loadout_value"] = readyup_data["loadout_value"]
-                if "loadout_value" in readyup_conf:
-                    confidence["loadout_value"] = readyup_conf["loadout_value"]
-            if readyup_data.get("map_name") and not extracted.get("map_name"):
-                extracted["map_name"] = readyup_data["map_name"]
-                if "map_name" in readyup_conf:
-                    confidence["map_name"] = readyup_conf["map_name"]
-            if readyup_data.get("crew_size"):
-                extracted["crew_size"] = readyup_data["crew_size"]
-                if "crew_size" in readyup_conf:
-                    confidence["crew_size"] = readyup_conf["crew_size"]
+            sources = readyup_data.pop("field_evidence", {})
+            for field in ("player_gamertag", "loadout_value", "map_name", "crew_size"):
+                value = readyup_data.get(field)
+                if value is None or (field == "map_name" and extracted.get(field) is not None):
+                    if field in sources:
+                        evidence.setdefault(field, sources[field])
+                    continue
+                extracted[field] = value
+                if field in readyup_conf:
+                    confidence[field] = readyup_conf[field]
+                if field in sources:
+                    evidence[field] = sources[field]
             break
 
         extracted["_confidence"] = confidence
+        extracted["field_evidence"] = evidence
         return extracted
 
     def _extract_shell(self, ss_dir: Path) -> dict:
         """Classify the player's shell from character crop images (Call 2A)."""
         conf_map = {}
+        for name in ("deploying.jpg", "run.jpg", "readyup_3.jpg", "readyup_2.jpg", "readyup_1.jpg", "readyup.jpg"):
+            screenshot = ss_dir / name
+            if not screenshot.is_file():
+                continue
+            image = _open_capture_image(screenshot)
+            if image is None:
+                continue
+            with closing(image):
+                recognized = self.ocr.read_shell_name(image)
+            if recognized.get("shell_name") is not None:
+                return recognized
 
         # Look for character crop files (named *_char.jpg)
         char_crops = sorted([
@@ -248,8 +360,41 @@ class AlphaProcessor:
             if crop.exists():
                 char_crops = [crop]
 
+        if char_crops and not self.ocr.allow_heavy_ocr:
+            return {"shell_name": None, "_confidence": {}, "field_evidence": {
+                "shell_name": field_evidence(method="model_disabled_for_resource_mode", image_path=str(char_crops[0]))}}
+
+        # The small manifest avoids loading PyTorch for a known-incomplete model.
+        if char_crops and self.shell_classifier is None:
+            manifest = Path(__file__).parent / "models" / "shell_classes.json"
+            try:
+                classes = json.loads(manifest.read_text(encoding="utf-8"))
+                available = {name.casefold() for name in classes.values()}
+                missing = [name for name in self.profile.get("shells", [])
+                           if name.casefold() not in available]
+                if missing:
+                    return {"shell_name": None, "_confidence": {}, "field_evidence": {
+                        "shell_name": field_evidence(method="classifier_vocab_incomplete",
+                            image_path=str(char_crops[0]),
+                            raw_text="Checkpoint manifest is missing profile classes: " + ", ".join(missing))}}
+            except (OSError, ValueError, AttributeError):
+                logger.debug("Classifier manifest unavailable; checking checkpoint", exc_info=True)
+
         for crop_path in char_crops:
             try:
+                if self.shell_classifier is None:
+                    checkpoint()
+                    from .shell_classifier import ShellClassifier
+                    self.shell_classifier = ShellClassifier()
+                checkpoint_classes = {name.casefold() for name in self.shell_classifier.class_names}
+                missing = [name for name in self.profile.get("shells", [])
+                           if name.casefold() not in checkpoint_classes]
+                if missing:
+                    return {"shell_name": None, "_confidence": {}, "field_evidence": {
+                        "shell_name": field_evidence(method="classifier_vocab_incomplete",
+                            image_path=str(crop_path),
+                            raw_text="Checkpoint is missing profile classes: " + ", ".join(missing))}}
+                checkpoint()
                 shell_name, shell_conf = self.shell_classifier.predict(crop_path)
                 if shell_conf >= 0.5:
                     logger.info(
@@ -257,7 +402,10 @@ class AlphaProcessor:
                         shell_name, shell_conf * 100, crop_path.name,
                     )
                     conf_map["shell_name"] = round(shell_conf, 2)
-                    return {"shell_name": shell_name, "_confidence": conf_map}
+                    return {"shell_name": shell_name, "_confidence": conf_map,
+                            "field_evidence": {"shell_name": field_evidence(
+                                shell_name, method="mobilenet_v2", confidence=shell_conf,
+                                image_path=str(crop_path))}}
                 else:
                     logger.info(
                         "Shell prediction below threshold: %s (%.1f%%) from %s",
@@ -275,67 +423,106 @@ class AlphaProcessor:
             if not path.exists():
                 continue
 
-            img = Image.open(path)
-
-            # Check if it's a deploy screen
-            frame = cv2.imread(str(path))
-            if frame is None or not self.engine.is_deploy_screen(frame):
+            # Phase-labelled captures already identify deployment. A template gate
+            # adds no coordinate evidence and unnecessarily loads image assets.
+            img = _open_capture_image(path)
+            if img is None:
                 continue
-
-            coords_data = self.ocr.read_spawn_coordinates(img)
+            with closing(img):
+                coords_data = self.ocr.read_spawn_coordinates(img)
             if coords_data.get("spawn_coordinates"):
                 return coords_data
 
         return {"_confidence": {}}
 
-    def _extract_stats(self, ss_dir: Path) -> dict:
+    def _extract_stats(self, ss_dir: Path, player_gamertag: str | None = None) -> dict:
         """Extract end-of-run stats from stats/endgame screenshots (Call 2)."""
+        if not player_gamertag:
+            player_gamertag = _configured_player_tag()
         extracted = {}
         confidence = {}
+        evidence = {}
 
         # --- Stats tab screenshots (primary source) ---
         stats_files = sorted([
             f for f in ss_dir.iterdir()
-            if f.name.startswith("stats_") and "crop" not in f.name and f.suffix == ".jpg"
+            if f.name.lower().startswith(("stats", "result", "postgame", "transition", "loadout", "progress"))
+            and "crop" not in f.name.lower() and f.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")
         ])
 
+        seen = set()
+        outcome_disputed = False
         if stats_files:
-            extracted["stats_tab_found"] = True
-
-            # Use stats_3 if available (stats_1/2 may capture the EXFILTRATED splash
-            # before stat values load). stats_3 is most likely to have full data.
-            best = stats_files[-1] if len(stats_files) > 0 else stats_files[0]
-            img = Image.open(best)
-
-            stats_data = self.ocr.read_stats_tab(img)
-            stats_conf = stats_data.pop("_confidence", {})
-            extracted.update({k: v for k, v in stats_data.items() if v is not None})
-            confidence.update(stats_conf)
-
-            # Try other stats screenshots for missing fields
-            for sf in stats_files:
-                if sf == best:
+            observations = {}
+            for screenshot in reversed(stats_files):
+                img = _open_capture_image(screenshot, seen)
+                if img is None:
                     continue
-                img2 = Image.open(sf)
-                stats2 = self.ocr.read_stats_tab(img2)
-                stats2_conf = stats2.pop("_confidence", {})
-                for key, val in stats2.items():
-                    if val is not None and extracted.get(key) is None:
-                        extracted[key] = val
-                        if key in stats2_conf:
-                            confidence[key] = stats2_conf[key]
+                with closing(img):
+                    data = self.ocr.read_report(img, player_gamertag=player_gamertag)
+                scores = data.pop("_confidence", {})
+                sources = data.pop("field_evidence", {})
+                outcome_source = sources.get("survived", {})
+                if outcome_source.get("status") == "conflict" or outcome_source.get("method") == "unconfirmed_player_panel":
+                    outcome_disputed = True
+                # Readers may omit a null-valued field while retaining its failed
+                # observation. Keep that provenance independently of data keys.
+                for field, source in sources.items():
+                    evidence.setdefault(field, source)
+                for field, value in data.items():
+                    if value is not None and value != []:
+                        observations.setdefault(field, []).append((value, scores.get(field, 0), sources.get(field)))
+            for field, candidates in observations.items():
+                # Conflicting frames require a repeated reading. Ties stay unknown.
+                groups = []
+                for candidate in candidates:
+                    group = next((group for group in groups if group[0][0] == candidate[0]), None)
+                    if group is None:
+                        groups.append([candidate])
+                    else:
+                        group.append(candidate)
+                groups.sort(key=len, reverse=True)
+                if len(groups) > 1 and len(groups[0]) <= len(groups[1]):
+                    # Keep a representative source per distinct reading, so the
+                    # unresolved value can be reviewed against its actual pixels.
+                    alternatives = [group[0][2] or field_evidence(group[0][0]) for group in groups[:8]]
+                    evidence[field] = {**alternatives[0], "status": "conflict", "value": None,
+                                       "confidence": None, "method": "conflicting_screenshots",
+                                       "observations": alternatives}
+                    if field == "survived":
+                        outcome_disputed = True
+                    continue
+                value, score, source = max(groups[0], key=lambda item: item[1])
+                extracted[field] = value
+                confidence[field] = score
+                evidence[field] = source or field_evidence(value, method="local_extractor")
+            # Recompute totals after merging their components across screenshots.
+            combatant = extracted.get("combatant_eliminations")
+            runner = extracted.get("runner_eliminations")
+            extracted["kills"] = combatant + runner if combatant is not None and runner is not None else None
+            evidence["kills"] = field_evidence(extracted["kills"], method="sum_observed_eliminations")
+            confidence["kills"] = min(confidence.get("combatant_eliminations", 0), confidence.get("runner_eliminations", 0))
+            extracted["stats_tab_found"] = any(extracted.get(field) is not None for field in self.ocr.stat_labels)
+            extracted["loadout_tab_found"] = any(extracted.get(field) is not None
+                                                 for field in ("primary_weapon", "secondary_weapon"))
 
         # --- Endgame screenshot (survived detection fallback) ---
         endgame = ss_dir / "endgame.jpg"
-        if endgame.exists() and extracted.get("survived") is None:
-            frame = cv2.imread(str(endgame))
-            if frame is not None:
-                survived = self.engine.detect_survived(frame)
-                if survived is not None:
+        if endgame.is_file() and extracted.get("survived") is None and not outcome_disputed:
+            image = _open_capture_image(endgame, seen)
+            if image is not None:
+                with closing(image):
+                    reading = self.ocr.read_stats_tab(image, player_gamertag=player_gamertag)
+                survived = reading.get("survived")
+                if isinstance(survived, bool):
                     extracted["survived"] = survived
-                    confidence["survived"] = 0.85  # Template match = reliable
+                    confidence["survived"] = reading["_confidence"]["survived"]
+                    evidence["survived"] = reading["field_evidence"]["survived"]
+        if (stats_files or endgame.is_file()) and not seen:
+            raise ValueError("No result screenshot could be decoded. The original files are available for retry.")
 
         extracted["_confidence"] = confidence
+        extracted["field_evidence"] = evidence
         return extracted
 
     # =========================================================================
@@ -362,6 +549,10 @@ class AlphaProcessor:
         -------
         dict with: grade, summary, highlights, audio_segments
         """
+        if stats.get("needs_review") or stats.get("survived") is None:
+            return {"grade": None, "summary": None, "highlights": [],
+                    "audio_segments": 0, "combat_intensity": 0.0}
+
         # Detect highlights from video (HUD + audio)
         highlights = []
         audio_segments = []
@@ -369,7 +560,7 @@ class AlphaProcessor:
 
         if video_path:
             try:
-                from backend.app.alpha.highlight_detector import HighlightDetector
+                from .highlight_detector import HighlightDetector
 
                 detector = HighlightDetector()
                 highlights = detector.detect(video_path, stats=stats, audio_path=audio_path)
@@ -416,7 +607,7 @@ class AlphaProcessor:
     # =========================================================================
 
     def process_run(self, screenshots_dir: str | Path,
-                    video_path: str | None = None) -> dict:
+                    video_path: str | None = None, *, discover_video: bool = False) -> dict:
         """
         Process a complete run: extract stats, grade, summary, and highlights.
 
@@ -432,8 +623,8 @@ class AlphaProcessor:
         # Phase 1
         stats = self.process_phase1(screenshots_dir)
 
-        # Auto-detect video if not provided
-        if video_path is None:
+        # Screenshot processing does not open a sibling recording implicitly.
+        if video_path is None and discover_video:
             ss_dir = Path(screenshots_dir)
             parent = ss_dir.parent if ss_dir.name == "screenshots" else ss_dir
             for mp4 in parent.glob("*.mp4"):
@@ -466,14 +657,14 @@ def process_single_run(run_dir: str):
 
 
 def process_all_runs():
-    """Process all available runs and compare to DB ground truth."""
+    """Compare local output with unverified historical database values."""
     import os
-    from backend.app.alpha.data_prep import CLIPS_DIR, get_db_runs, match_folder_to_run
+    from .data_prep import CLIPS_DIR, get_db_runs, match_folder_to_run
 
     proc = AlphaProcessor()
     runs = get_db_runs()
 
-    print("Processing all runs with AlphaProcessor...\n")
+    print("Comparing AlphaProcessor with unverified database history (agreement only)...\n")
 
     for folder in sorted(CLIPS_DIR.iterdir()):
         if not folder.name.startswith("run_"):

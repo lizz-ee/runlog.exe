@@ -28,29 +28,52 @@ Architecture:
 """
 
 import os
+from collections.abc import Callable
 import queue
 import subprocess
+import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from .phase1_control import Phase1Cancelled, phase1_work
+from .processing_control import ProcessingCancelled, checkpoint, processing_work
 from datetime import datetime
 
 from PIL import Image
 import io
+import json
+import math
+from datetime import timezone
 
 from . import perf
 from . import cli_registry
 from .detection.ocr import (
     detect_crew_size,
     detect_game_state,
+    detect_full_frame_state,
     detect_kill_feed,
     detect_map_variant,
+    has_deployment_context,
 )
 from .rust_recorder import RustRecorder
 from .audio_sidecar import AudioSidecarRecorder
+from .game_profiles import get_game_profile
 
 MAX_P1_WORKERS = 4   # Phase 1 (fast stats extraction) — unconstrained
 MAX_P2_WORKERS = 1   # Phase 2 (video narrative + clips) — heavy, capped
+
+
+class _DispatchQueue(queue.Queue):
+    """Actual recording paths stay in the queue; optional work can wake its owner."""
+
+    def __init__(self):
+        super().__init__()
+        self.activity = threading.Event()
+
+    def put(self, item, block=True, timeout=None):
+        super().put(item, block, timeout)
+        self.activity.set()
 
 
 class AutoCapture:
@@ -65,13 +88,27 @@ class AutoCapture:
         # State
         self._running = False
         self._recording = False
+        self._starting_capture = False
         self._recording_start: float = 0
+        self._recording_monotonic_start = 0.0
+        self._observation_at = 0.0
         self._recording_path: str | None = None
         self._recording_lock = threading.RLock()
         self._capture_health_error: str | None = None
         self._low_submit_fps_since: float = 0.0
         self._recording_failure_latched: str | None = None
         self._capture_mode: str = "none"
+        self._capture_kind = "video"
+        self._capture_warning: str | None = None
+        self._last_capture_input_health = "stopped"
+        self._capture_started_at: str | None = None
+        self._recording_options: dict = {}
+        self._recording_segments: list[dict] = []
+        self._recording_recoveries = 0
+        self._evidence_cancel = threading.Event()
+        self._postgame_deadline: float | None = None
+        self._stats_burst_finished = False
+        self._stats_captured = False
 
         # Rust recorder
         self._recorder = RustRecorder()
@@ -98,20 +135,41 @@ class AutoCapture:
         self._recent_kill_feed: dict[str, float] = {}
         self._selected_crew_size: int | None = None
         self._selected_crew_size_at: float = 0
+        self._pending_transition: tuple[str, float] | None = None
+        self._pending_transition_method: str | None = None
+        self._loadout_frames: dict[str, bytes] = {}
+        self._loadout_phase: str | None = None
+        self._loadout_floor = 0.0
+        self._loadout_seen_at: float | None = None
+        self._last_full_frame_ocr_at: float | None = None
+        self._last_full_frame_ocr_seq: int | None = None
+        self._last_full_frame_ocr_captured_at: float | None = None
+        self._last_detection_evidence: dict | None = None
+        self._game_process_running = True
 
         # Processing queue + executors
-        self._process_queue: queue.Queue = queue.Queue()
+        self._process_queue = _DispatchQueue()
         self._last_process_result: dict | None = None
         self._processing_items: list[dict] = []
         self._processing_lock = threading.Lock()
+        self._p1_condition = threading.Condition()
+        self._p1_generation = object()
+        self._p1_paused: set[str] = set()
+        self._p2_paused: set[str] = set()
         self._asset_lock = threading.Lock()
         self._asset_generating: set[str] = set()
+        self._pending_full_previews: dict[str, tuple[object, Callable[[], None]]] = {}
+        self._active_full_preview: str | None = None
+        self._library_asset_executor: ThreadPoolExecutor | None = None
         self.resumed_count: int = 0
         self._p1_executor: ThreadPoolExecutor | None = None
         self._p2_executor: ThreadPoolExecutor | None = None
 
         # P2 gating — track active count, hold overflow in waiting list
         self._p2_active: int = 0
+        self._p1_processing: set[str] = set()
+        self._p2_processing: set[tuple[str, int]] = set()
+        self._p2_retry_after: dict[tuple[str, int], float] = {}
         self._p2_active_lock = threading.Lock()
         self._p2_waiting: list[tuple[str, int]] = []  # [(filepath, run_id), ...]
         self._p2_max_workers: int = MAX_P2_WORKERS
@@ -150,6 +208,7 @@ class AutoCapture:
             return self.get_status()
 
         self._running = True
+        self._reset_loadout(time.monotonic())
         print("[capture] Starting AutoCapture...")
 
         # Set Python process to below normal priority — detection is fast (winocr ~16ms),
@@ -201,27 +260,16 @@ class AutoCapture:
         from .api.settings_api import get_config_value
         p1_workers = get_config_value("p1_workers") or MAX_P1_WORKERS
         p2_workers = get_config_value("p2_workers") or MAX_P2_WORKERS
-        self._p2_max_workers = p2_workers
         self._auto_p1 = get_config_value("auto_p1") if get_config_value("auto_p1") is not None else True
         self._auto_p2 = get_config_value("auto_p2") if get_config_value("auto_p2") is not None else True
         self._processor_mode = get_config_value("processor_mode") or "alpha"
         guard_mode = get_config_value("processing_guard_mode") or "recording"
         self._processing_guard_mode = guard_mode if guard_mode in ("recording", "game", "off") else "recording"
-        print(f"[capture] Processing pools: P1={p1_workers} workers, P2={p2_workers} workers")
         print(f"[capture] Auto-run: P1={self._auto_p1}, P2={self._auto_p2}")
         print(f"[capture] Processing guard: {self._processing_guard_mode}")
-        # initializer pins every worker thread to EcoQoS + below-normal so the
-        # heavy torch/OCR/cv2 work runs on E-cores and yields to the game.
-        self._p1_executor = ThreadPoolExecutor(
-            max_workers=p1_workers, thread_name_prefix="p1-processor",
-            initializer=perf.eco_qos_init,
-        )
-        self._p2_executor = ThreadPoolExecutor(
-            max_workers=p2_workers, thread_name_prefix="p2-processor",
-            initializer=perf.eco_qos_init,
-        )
+        p1_workers = self._create_processing_pools(p1_workers, p2_workers, get_config_value("resource_mode"))
         self._dispatcher_thread = threading.Thread(
-            target=self._dispatcher_loop, daemon=True, name="dispatcher"
+            target=self._dispatcher_loop, args=(p1_workers,), daemon=True, name="dispatcher"
         )
         self._dispatcher_thread.start()
 
@@ -244,9 +292,52 @@ class AutoCapture:
         self._broadcast_status()
         return self.get_status()
 
+    def _create_processing_pools(self, p1_workers: int, p2_workers: int, resource_mode: str) -> int:
+        if resource_mode == "low":
+            # Separate one-thread pools still overlap full scorecard images and
+            # a hardware decoder. Include library previews requested before
+            # detection started in the same execution slot.
+            with self._asset_lock:
+                worker = self._library_asset_executor
+                self._library_asset_executor = None
+                if worker is None:
+                    worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="capture-processor",
+                                                initializer=perf.eco_qos_init)
+            self._p1_executor = self._p2_executor = worker
+            self._p2_max_workers = 1
+            print("[capture] LOW processing pool: one shared worker")
+            return 1
+        self._p1_executor = ThreadPoolExecutor(
+            max_workers=p1_workers, thread_name_prefix="p1-processor", initializer=perf.eco_qos_init)
+        self._p2_executor = ThreadPoolExecutor(
+            max_workers=p2_workers, thread_name_prefix="p2-processor", initializer=perf.eco_qos_init)
+        self._p2_max_workers = p2_workers
+        print(f"[capture] Processing pools: P1={p1_workers} workers, P2={p2_workers} workers")
+        return p1_workers
+
+    @staticmethod
+    def _release_ocr_model():
+        # A capture transition can signal either disposable OCR reader without
+        # importing its controller or waiting for model inference on this thread.
+        release = getattr(sys.modules.get(f"{__package__}.alpha.easyocr_worker"), "release", None)
+        if release is not None:
+            release()
+
     def stop(self) -> dict:
         """Stop everything."""
-        self._running = False
+        with self._p1_condition:
+            self._running = False
+            self._p1_generation = object()
+            self._p1_condition.notify_all()
+        self._release_ocr_model()
+        with self._asset_lock:
+            # Unstarted previews are reconstructible from the saved recording.
+            # Removing their reservations lets Run History request them after stop.
+            self._asset_generating.difference_update(self._pending_full_previews)
+            self._pending_full_previews.clear()
+            if self._library_asset_executor:
+                self._library_asset_executor.shutdown(wait=False)
+                self._library_asset_executor = None
 
         if self._recording:
             self._stop_recording()
@@ -263,7 +354,7 @@ class AutoCapture:
             self._executor.shutdown(wait=False)
         if self._p1_executor:
             self._p1_executor.shutdown(wait=False)
-        if self._p2_executor:
+        if self._p2_executor and self._p2_executor is not self._p1_executor:
             self._p2_executor.shutdown(wait=False)
 
         for thread in [self._ocr_thread, self._dispatcher_thread, self._recorder_watchdog_thread]:
@@ -274,7 +365,7 @@ class AutoCapture:
         self._broadcast_status()
         return self.get_status()
 
-    def get_status(self) -> dict:
+    def _recording_status(self) -> dict:
         recording_seconds = 0
         if self._recording and self._recording_start:
             recording_seconds = time.time() - self._recording_start
@@ -285,6 +376,10 @@ class AutoCapture:
             )
         if not self._recording:
             recording_health = "idle"
+        elif self._recorder.recording_interrupted_reason:
+            recording_health = "recovering"
+        elif self._capture_kind == "stats":
+            recording_health = "healthy"
         elif self._recorder.recording_state == "starting":
             recording_health = "starting"
         elif progress_age is not None and progress_age > 8:
@@ -297,10 +392,41 @@ class AutoCapture:
         else:
             recording_health = "healthy"
 
+        return {
+            "active": self._running,
+            "recording": self._recording,
+            "recording_seconds": round(recording_seconds, 1),
+            "recording_backend": "stats" if self._recording and self._capture_kind == "stats" else self._recorder.recording_backend,
+            "tracking_mode": self._capture_kind,
+            "recording_health": recording_health,
+            "recording_submitted_fps_recent": round(self._recorder.recording_submitted_fps_recent, 1),
+            "recording_progress_age": round(progress_age, 1) if progress_age is not None else None,
+            "window_found": self._recorder.window_name is not None,
+            "last_detection": self._last_detection,
+            "queue_size": self._process_queue.qsize(),
+        }
+
+    def get_desktop_status(self) -> dict:
+        """Only the fields used by the HUD, power blocker and quit dialog."""
+        status = self._recording_status()
+        with self._processing_lock:
+            status["processing_items"] = [
+                {"file": item["file"], "status": item["status"]} for item in self._processing_items
+            ]
+        return status
+
+    def get_status(self) -> dict:
+        with self._p1_condition:
+            paused = self._p1_paused.copy()
+            highlights_paused = self._p2_paused.copy()
+        input_health, frame_age, input_error = self._capture_input_status()
         with self._processing_lock:
             items = [
                 {
                     "file": i["file"],
+                    "paused_for_gameplay": i["file"] in paused or i["file"] in highlights_paused,
+                    "paused_phase": ("p2" if i["file"] in highlights_paused else
+                                     "p1" if i["file"] in paused else None),
                     "status": i["status"],
                     "run_id": i["run_id"],
                     "duration_seconds": i.get("duration_seconds"),
@@ -328,40 +454,43 @@ class AutoCapture:
             s = item["status"]
             status_counts[s] = status_counts.get(s, 0) + 1
 
+        with self._frame_lock:
+            has_frame = self._latest_frame is not None
+            preview_sequence = self._frame_seq
+        profile = get_game_profile()
         return {
-            "active": self._running,
-            "recording": self._recording,
-            "recording_seconds": round(recording_seconds, 1),
+            **self._recording_status(),
             "recording_path": self._recording_path,
-            "recording_state": self._recorder.recording_state,
-            "recording_backend": self._recorder.recording_backend,
-            "recording_health": recording_health,
+            "recording_state": "tracking" if self._recording and self._capture_kind == "stats" else self._recorder.recording_state,
+            "capture_warning": self._capture_warning,
+            "recording_recoveries": self._recording_recoveries,
+            "profile_id": profile["id"],
+            "profile_version": profile["version"],
             "recording_capture_fps": round(self._recorder.recording_capture_fps, 1),
             "recording_submitted_fps": round(self._recorder.recording_submitted_fps, 1),
             "recording_capture_fps_recent": round(
                 self._recorder.recording_capture_fps_recent, 1
             ),
-            "recording_submitted_fps_recent": round(
-                self._recorder.recording_submitted_fps_recent, 1
-            ),
             "recording_captured_frames": self._recorder.recording_captured_frames,
             "recording_submitted_frames": self._recorder.recording_submitted_frames,
             "recording_dropped_frames": self._recorder.recording_dropped_frames,
-            "recording_progress_age": round(progress_age, 1) if progress_age is not None else None,
-            "queue_size": self._process_queue.qsize(),
             "processing_phase": processing_phase,
             "processing_items": items,
             "status_counts": status_counts,
             "resumed_count": self.resumed_count,
             "capture_mode": self._capture_mode,
-            "capture_error": self._capture_health_error or self._recorder.last_error,
+            "capture_input_health": input_health,
+            "capture_frame_age": round(frame_age, 1) if frame_age is not None else None,
+            "capture_error": self._capture_health_error or self._recorder.last_error or input_error,
             "audio_capture_active": self._audio.active,
             "audio_capture_path": self._audio.path,
             "audio_capture_error": self._audio.error,
             "capture_resolution": f"{self._recorder.width}x{self._recorder.height}" if self._recorder.width else None,
-            "has_frame": self._latest_frame is not None,
-            "window_found": self._recorder.window_name is not None,
-            "last_detection": self._last_detection,
+            "wgc_delivery_cap_fps": self._recorder.wgc_delivery_cap_fps,
+            "wgc_delivery_mode": self._recorder.wgc_delivery_mode,
+            "has_frame": has_frame,
+            "preview_sequence": preview_sequence,
+            "last_detection_evidence": self._last_detection_evidence,
             "detection_count": 0,
             "last_result": self._last_process_result,  # protected by _processing_lock at write site
             "auto_p1": self._auto_p1,
@@ -389,20 +518,61 @@ class AutoCapture:
 
     # -- Frame relay (OCR frames from Rust binary) -------------------------
 
+    def _capture_input_status(self) -> tuple[str, float | None, str | None]:
+        """Read cached IPC receipt clocks without probing or restarting capture."""
+        if not self._running:
+            return "stopped", None, None
+        if not self._recorder.is_running or self._recorder.window_name is None:
+            return "waiting_for_game", None, None
+        now = time.monotonic()
+        payload_at = getattr(self._recorder, "last_payload_received_at", None)
+        ready_at = getattr(self._recorder, "ready_received_at", None)
+        if type(payload_at) in (int, float) and math.isfinite(payload_at):
+            age = max(0.0, now - payload_at)
+            if age >= 10.0:
+                # WGC is change-driven: a static/occluded window can legitimately
+                # retain its last payload without producing another callback.
+                return "unchanged", age, None
+            return "live", age, None
+        if type(ready_at) in (int, float) and math.isfinite(ready_at):
+            age = max(0.0, now - ready_at)
+            if age >= 10.0:
+                return "stalled", None, f"Marathon window is ready, but no capture frames arrived for {age:.1f}s"
+        return "awaiting_frames", None, None
+
+    def _broadcast_input_health_transition(self) -> bool:
+        health, _age, _error = self._capture_input_status()
+        if health == self._last_capture_input_health:
+            return False
+        self._last_capture_input_health = health
+        self._broadcast_status()
+        return True
+
     def _recorder_watchdog_loop(self):
         """Keep game discovery and run finalization independent of Electron."""
         while self._running:
-            if self._recording and self._recorder.recording_state == "failed":
+            self._broadcast_input_health_transition()
+            if self._recording and self._capture_kind == "video" and self._recorder.recording_interrupted_reason:
+                self._recover_recording_segment()
+                continue
+            if self._recording and self._capture_kind == "video" and self._recorder.recording_state == "failed":
                 reason = self._recorder.last_error or "Recording backend exited unexpectedly"
                 print(f"[capture] HEALTH FAULT: {reason}")
                 self._capture_health_error = reason
                 self._stop_recording(failure_reason=reason)
                 continue
 
+            if self._finish_postgame_if_due():
+                continue
+
             if (
                 self._recording
+                and self._capture_kind == "video"
                 and self._recorder.recording_state == "recording"
                 and self._recording_start
+                # A confirmed result can legitimately stay still while we wait
+                # for the scorecard. Its own deadline bounds this interval.
+                and self._postgame_deadline is None
             ):
                 elapsed = time.time() - self._recording_start
                 last_progress = self._recorder.recording_last_progress_at
@@ -441,28 +611,31 @@ class AutoCapture:
                     self._low_submit_fps_since = 0.0
 
             if self._recorder.available and not self._recorder.is_running:
-                with self._recorder_restart_lock:
-                    if not self._running or self._recorder.is_running:
-                        continue
+                with self._recording_lock:
+                    with self._recorder_restart_lock:
+                        if not self._running or self._recorder.is_running:
+                            continue
 
-                    if self._recording:
-                        print("[capture] Marathon window closed during a run -- finalizing recording")
-                        self._stop_recording()
+                        if self._recording:
+                            print("[capture] Marathon window closed during a run -- finalizing recording")
+                            self._stop_recording()
 
-                    self._recorder.stop()
-                    with self._frame_lock:
-                        self._latest_frame = None
-                    self._last_detection = None
-                    self._scan_state = "lobby"
-                    self._state_changed_at = time.time()
+                        self._recorder.stop()
+                        with self._frame_lock:
+                            self._latest_frame = None
+                        self._last_detection = None
+                        self._reset_loadout(time.monotonic())
+                        self._scan_state = "lobby"
+                        self._state_changed_at = time.time()
 
-                    if self._running and self._recorder.start():
-                        self._capture_mode = "wgc"
-                        print("[capture] Recorder watchdog armed for the next Marathon window")
-                    else:
-                        self._capture_mode = "unavailable"
-                    self._broadcast_status()
-
+                        if self._running and self._recorder.start():
+                            self._capture_mode = "wgc"
+                            print("[capture] Recorder watchdog armed for the next Marathon window")
+                        else:
+                            self._capture_mode = "unavailable"
+                        self._broadcast_status()
+            if self._processing_guard_mode == "game":
+                self._refresh_game_process_state()
             time.sleep(2)
 
         print("[capture] Recorder watchdog stopped.")
@@ -494,16 +667,14 @@ class AutoCapture:
         of saving a stale frame. Falls back to the latest cached frame on
         timeout.
         """
-        with self._frame_lock:
-            start_seq = self._frame_seq
+        _, start_seq = self._recorder.get_latest_native_frame()
         self._recorder.request_full_frame()
-        deadline = time.time() + timeout
-        while time.time() < deadline and self._running:
-            with self._frame_lock:
-                if self._frame_seq != start_seq:
-                    return self._latest_frame
-            time.sleep(0.05)
-        return self.get_latest_frame_jpeg()
+        deadline = time.monotonic() + timeout
+        while self._running and time.monotonic() < deadline:
+            frame, seq = self._recorder.wait_for_native_frame(start_seq, timeout=0.2)
+            if seq != start_seq:
+                return frame
+        return None
 
     # -- OCR loop (state machine) ------------------------------------------
     # States: lobby → deploy → endgame → postgame → lobby
@@ -511,9 +682,50 @@ class AutoCapture:
 
     # State timeouts — fall back to lobby if stuck too long
     _STATE_TIMEOUTS = {
+        'deploy': 180,
         'endgame': 1800,  # 30min without RUN_COMPLETE → game crashed or alt-tabbed
         'postgame': 45,   # Stats screen should appear quickly after RUN_COMPLETE
     }
+
+    def _finish_postgame_if_due(self) -> bool:
+        deadline = self._postgame_deadline
+        if deadline is None or (not self._stats_burst_finished and time.monotonic() < deadline):
+            return False
+        with self._recording_lock:
+            if not self._recording or self._postgame_deadline != deadline:
+                return False
+            self._stop_recording_locked()
+            return True
+
+    def _full_frame_anchor_fallback(self) -> dict | None:
+        """Read a fresh cached preview at most once per ten seconds after ROI misses."""
+        now = time.monotonic()
+        if self._last_full_frame_ocr_at is not None and now - self._last_full_frame_ocr_at < 10:
+            return None
+        if not self._recorder.is_running or self._recorder.window_name is None:
+            return None
+        # Snapshot bytes, sequence and acquisition time together; never request a GPU frame.
+        with self._recorder._frame_lock:
+            frame = self._recorder._latest_frame
+            seq = self._recorder._frame_seq
+            captured_at = self._recorder.frame_captured_at
+        if (not frame or seq == self._last_full_frame_ocr_seq
+                or captured_at == self._last_full_frame_ocr_captured_at
+                or type(captured_at) not in (int, float) or not math.isfinite(captured_at)
+                or not 0 <= now - captured_at <= 3):
+            return None
+        try:
+            with Image.open(io.BytesIO(frame)) as image:
+                image.load()
+                self._last_full_frame_ocr_at = now
+                self._last_full_frame_ocr_seq = seq
+                self._last_full_frame_ocr_captured_at = captured_at
+                result = detect_full_frame_state(image)
+            if result and 0 <= time.monotonic() - captured_at <= 3:
+                return {**result, "captured_at": captured_at}
+        except (OSError, ValueError, Image.DecompressionBombError) as error:
+            print(f"[capture] Full-frame fallback image unavailable: {error}")
+        return None
 
     def _ocr_loop(self):
         """OCR state machine — one region at a time.
@@ -530,30 +742,44 @@ class AutoCapture:
         self._state_changed_at = time.time()
         deploy_cycle = 0
         endgame_cycle = 0
-        lobby_deploy_probe_cycle = 0
         crew_probe_cycle = 0
 
         while self._running:
             # ---- Acquire region crops -----------------------------------------
-            regions_jpeg, seq = self._recorder.wait_for_regions(last_seq, timeout=1.0)
+            regions_jpeg, seq, captured_at = self._recorder.wait_for_regions(
+                last_seq, timeout=1.0, with_timestamp=True)
+            if not self._running:
+                break
             if not regions_jpeg or seq == last_seq:
+                if self._finish_postgame_if_due():
+                    continue
+                # A first static callback can deliver its preview after its regions.
+                # A missing/new-region timeout must not suppress that fresh preview.
+                if self._running:
+                    self._handle_detection(self._full_frame_anchor_fallback())
                 continue
             last_seq = seq
-            regions: dict[str, Image.Image] = {}
-            try:
-                for name, data in regions_jpeg.items():
-                    img = Image.open(io.BytesIO(data))
-                    img.load()  # force decode now so downstream ops are cheap
-                    regions[name] = img
-            except Exception as e:
-                print(f"[capture] region decode failed: {e}")
-                time.sleep(0.1)
+            self._observation_at = captured_at
+            if not 0 <= time.monotonic() - captured_at <= 3:
+                if not self._finish_postgame_if_due():
+                    self._handle_detection(self._full_frame_anchor_fallback())
                 continue
+            regions: dict[str, Image.Image] = {}
+            for name, data in regions_jpeg.items():
+                try:
+                    # PIL reads the header now and decodes pixels only if this
+                    # tick's detector actually uses the crop.
+                    regions[name] = Image.open(io.BytesIO(data))
+                except (OSError, ValueError, Image.DecompressionBombError) as error:
+                    print(f"[capture] Invalid {name} region: {error}")
 
             # ---- State timeout ------------------------------------------------
             timeout = self._STATE_TIMEOUTS.get(self._scan_state)
-            if timeout and (time.time() - self._state_changed_at) > timeout:
+            if timeout and self._postgame_deadline is None and (time.time() - self._state_changed_at) > timeout:
                 old_state = self._scan_state
+                if old_state == 'deploy':
+                    with self._recording_lock:
+                        self._reset_loadout(captured_at)
                 self._scan_state = 'lobby'
                 self._state_changed_at = time.time()
                 print(f"[capture] State timeout: stuck in '{old_state}' for >{timeout}s, falling back to lobby")
@@ -561,18 +787,25 @@ class AutoCapture:
                     print(f"[capture] Stopping orphaned recording due to timeout")
                     self._stop_recording()
                     continue
+                self._recorder.set_detection_state('lobby')
 
             # ---- Deploy cancel check (every 5th cycle) ------------------------
             if self._scan_state == 'deploy':
                 deploy_cycle += 1
                 if deploy_cycle % 5 == 0:
-                    lobby_result = detect_game_state(regions, scan_mode='lobby')
+                    lobby_result = detect_game_state({k: v for k, v in regions.items() if k != 'deploy'}, scan_mode='lobby')
+                    if lobby_result and lobby_result['type'] == 'in_run':
+                        if 0 <= time.monotonic() - captured_at <= 3:
+                            self._handle_detection({**lobby_result, "captured_at": captured_at})
+                        self._finish_postgame_if_due()
+                        continue
                     if lobby_result and lobby_result['type'] in (
                         'prepare', 'select_zone', 'ready_up', 'searching',
                     ):
-                        print(f"[capture] Lobby re-detected ({lobby_result['type']}) while in deploy — returning to lobby state")
-                        self._scan_state = 'lobby'
-                        self._state_changed_at = time.time()
+                        if not 0 <= time.monotonic() - captured_at <= 3:
+                            continue
+                        self._handle_detection({**lobby_result, "captured_at": captured_at})
+                        self._finish_postgame_if_due()
                         deploy_cycle = 0
                         continue
             else:
@@ -585,16 +818,14 @@ class AutoCapture:
             if self._scan_state == 'endgame':
                 endgame_cycle += 1
                 if endgame_cycle % 5 == 0:
-                    lobby_result = detect_game_state(regions, scan_mode='lobby')
+                    lobby_result = detect_game_state({k: v for k, v in regions.items() if k != 'deploy'}, scan_mode='lobby')
                     if lobby_result and lobby_result['type'] in (
                         'prepare', 'select_zone', 'ready_up', 'searching',
                     ):
                         print(f"[capture] Lobby re-detected ({lobby_result['type']}) while in endgame — missed RUN_COMPLETE, stopping recording")
-                        self._scan_state = 'lobby'
-                        self._state_changed_at = time.time()
                         endgame_cycle = 0
-                        if self._recording:
-                            self._stop_recording()
+                        if 0 <= time.monotonic() - captured_at <= 3:
+                            self._handle_detection({**lobby_result, "captured_at": captured_at})
                         continue
             else:
                 endgame_cycle = 0
@@ -624,20 +855,17 @@ class AutoCapture:
 
             result = detect_game_state(regions, scan_mode=self._scan_state)
 
-            # Marathon's lobby wording changes between builds and can omit the
-            # literal SEARCHING state entirely. If the lobby crop has no known
-            # signal, probe the deployment region at a low cadence so the map
-            # title can still start capture. This adds one small OCR call every
-            # ~3 seconds only while idle, and avoids missing a whole run.
-            if self._scan_state == 'lobby':
-                lobby_deploy_probe_cycle += 1
-                if result is None and lobby_deploy_probe_cycle % 3 == 0:
-                    result = detect_game_state(regions, scan_mode='deploy')
+            if result and 0 <= time.monotonic() - captured_at <= 3:
+                result["captured_at"] = captured_at
             else:
-                lobby_deploy_probe_cycle = 0
+                result = self._full_frame_anchor_fallback()
 
             if self._running:
                 self._handle_detection(result)
+                # A fresh acquisition can be the only view of the next map.
+                # Apply it before the previous run's scorecard timeout closes
+                # the file and potentially recycles the acquisition helper.
+                self._finish_postgame_if_due()
 
         print("[capture] OCR loop stopped.")
 
@@ -648,15 +876,21 @@ class AutoCapture:
         if not self._recording_path:
             return
         try:
+            now = max(0.0, self._observation_at - self._recording_monotonic_start)
+            # Region packets arrive in capture-time order. Expire the oldest
+            # accepted hints even when this tick has no eliminations.
+            while self._recent_kill_feed:
+                oldest = next(iter(self._recent_kill_feed))
+                if now - self._recent_kill_feed[oldest] < 15:
+                    break
+                del self._recent_kill_feed[oldest]
             lines = detect_kill_feed(regions.get('killfeed'))
             if not lines:
                 return
-            now = time.time() - self._recording_start
             new_events = []
             for line in lines:
                 norm = ''.join(line.split()).upper()
-                last_seen = self._recent_kill_feed.get(norm)
-                if last_seen is not None and (now - last_seen) < 15:
+                if norm in self._recent_kill_feed:
                     continue  # same feed entry still on screen
                 self._recent_kill_feed[norm] = now
                 new_events.append({"t": round(now, 1), "text": line})
@@ -669,71 +903,75 @@ class AutoCapture:
         except Exception as e:
             print(f"[capture] Kill feed scan failed: {e}")
 
-    # Map detection phases to descriptive filenames
-    _PHASE_NAMES = {'ready_up': 'readyup', 'run': 'run', 'deploying': 'deploying'}
-    _PHASE_SLOTS = {'ready_up': 1, 'run': 2, 'deploying': 3}
+    _LOADOUT_PHASES = {"ready_up": "readyup", "run": "run", "deploying": "deploying"}
 
-    def _save_phase_screenshot(self, name: str, phase: str, frame_jpeg: bytes):
-        """Save one screenshot per phase — full + center crop. Overwrites within same phase."""
-        phase_name = self._PHASE_NAMES.get(phase)
-        if not phase_name:
-            return 0
+    def _reset_loadout(self, observed_at: float):
+        self._loadout_frames.clear()
+        self._loadout_phase = None
+        self._loadout_floor = observed_at
+        self._loadout_seen_at = None
 
-        # Save full screenshot
-        full_path = os.path.join(self.recordings_dir, f"{name}_buf_{phase_name}.jpg")
-        with open(full_path, "wb") as f:
-            f.write(frame_jpeg)
+    def _observe_loadout(self, phase: str, observed_at: float):
+        """Keep at most one compressed preview per phase of this attempt."""
+        if phase in ("prepare", "select_zone"):
+            self._reset_loadout(observed_at)
+            return
+        if self._loadout_seen_at is not None and observed_at - self._loadout_seen_at > self._STATE_TIMEOUTS["deploy"]:
+            self._reset_loadout(observed_at)
+        if phase == "searching":
+            self._loadout_seen_at = observed_at
+            return
+        if phase not in self._LOADOUT_PHASES:
+            return
+        # Going back from RUN/DEPLOYING to READY UP starts a new loadout.
+        phases = tuple(self._LOADOUT_PHASES)
+        if self._loadout_phase and phases.index(phase) < phases.index(self._loadout_phase):
+            self._reset_loadout(observed_at)
+        if phase != self._loadout_phase:
+            # A cached preview from before this phase can show a different
+            # shell even when it arrived just a fraction of a second ago.
+            self._loadout_floor = max(self._loadout_floor, observed_at)
+            self._loadout_phase = phase
+        self._loadout_seen_at = observed_at
+        with self._recorder._frame_lock:
+            frame = self._recorder._latest_frame
+            captured_at = self._recorder.frame_captured_at
+        if frame and self._loadout_floor <= captured_at and 0 <= time.monotonic() - captured_at <= 3:
+            self._loadout_frames[phase] = frame
 
-        # Save center-cropped version (39-61%w, 39-64%h — loadout/shell/HUD)
-        try:
-            img = Image.open(io.BytesIO(frame_jpeg))
-            w, h = img.size
-            crop = img.crop((int(w * 0.39), int(h * 0.39), int(w * 0.61), int(h * 0.64)))
-            crop_path = os.path.join(self.recordings_dir, f"{name}_buf_{phase_name}_crop.jpg")
-            crop.save(crop_path, "JPEG", quality=85)
-
-            # For deploying phase: also generate character model + face crops for shell ID
-            if phase_name == 'deploying':
-                char_crop = img.crop((int(w * 0.395), int(h * 0.10), int(w * 0.605), int(h * 0.43)))
-                char_crop.save(os.path.join(self.recordings_dir, f"{name}_buf_character_crop.jpg"), "JPEG", quality=90)
-                face_crop = img.crop((int(w * 0.395), int(h * 0.43), int(w * 0.439), int(h * 0.581)))
-                face_crop.save(os.path.join(self.recordings_dir, f"{name}_buf_face_crop.jpg"), "JPEG", quality=90)
-        except Exception as e:
-            print(f"[capture] Crop failed for {phase_name}: {e}")
-
-        phases = ['readyup', 'run', 'deploying']
-        count = sum(1 for p in phases if os.path.exists(os.path.join(self.recordings_dir, f"{name}_buf_{p}.jpg")))
-        return count
+    def _save_loadout(self, screenshots_dir: str):
+        for phase, frame in self._loadout_frames.items():
+            self._save_deploy_shot(screenshots_dir, self._LOADOUT_PHASES[phase], frame)
+        self._reset_loadout(time.monotonic())
 
     def _save_deploy_shot(self, screenshots_dir: str, name: str, frame_jpeg: bytes):
-        """Save a deploy screenshot — full + center crop for coordinate reading."""
+        """Save the full frame and center crop, plus shell crops on DEPLOYING."""
         try:
             with open(os.path.join(screenshots_dir, f"{name}.jpg"), "wb") as f:
                 f.write(frame_jpeg)
             # Center crop (39-61%w, 39-64%h) for coordinate readability
-            img = Image.open(io.BytesIO(frame_jpeg))
-            w, h = img.size
-            crop = img.crop((int(w * 0.39), int(h * 0.39), int(w * 0.61), int(h * 0.64)))
-            crop.save(os.path.join(screenshots_dir, f"{name}_crop.jpg"), "JPEG", quality=85)
+            with Image.open(io.BytesIO(frame_jpeg)) as img:
+                w, h = img.size
+                crop = img.crop((int(w * 0.39), int(h * 0.39), int(w * 0.61), int(h * 0.64)))
+                crop.save(os.path.join(screenshots_dir, f"{name}_crop.jpg"), "JPEG", quality=85)
+                if name == "deploying":
+                    char = img.crop((int(w * 0.395), int(h * 0.10), int(w * 0.605), int(h * 0.43)))
+                    char.save(os.path.join(screenshots_dir, "character_crop.jpg"), "JPEG", quality=90)
+                    face = img.crop((int(w * 0.395), int(h * 0.43), int(w * 0.439), int(h * 0.581)))
+                    face.save(os.path.join(screenshots_dir, "face_crop.jpg"), "JPEG", quality=90)
         except Exception as e:
             print(f"[capture] Deploy shot save failed ({name}): {e}")
 
     def _detect_buffered_map_variant(self) -> str | None:
-        """Read the newest pre-deploy full frame's contract chip once."""
-        candidates = []
-        for phase_name in ('deploying', 'run', 'readyup'):
-            path = os.path.join(self.recordings_dir, f"readyup_buf_{phase_name}.jpg")
-            if os.path.exists(path):
-                candidates.append(path)
-        if not candidates:
-            return None
-        newest = max(candidates, key=os.path.getmtime)
-        try:
-            with Image.open(newest) as img:
-                return detect_map_variant(img)
-        except Exception as e:
-            print(f"[capture] Buffered map variant probe failed: {e}")
-            return None
+        """Read the most advanced available loadout phase from this attempt."""
+        frame = next(reversed(self._loadout_frames.values()), None)
+        if frame:
+            try:
+                with Image.open(io.BytesIO(frame)) as image:
+                    return detect_map_variant(image)
+            except (OSError, ValueError, Image.DecompressionBombError) as error:
+                print(f"[capture] Buffered map variant probe failed: {error}")
+        return None
 
     def _save_stats_shot(self, screenshots_dir: str, name: str, frame_jpeg: bytes):
         """Save a stats screenshot — full + wide crop (all columns, ELIMINATED through Run Time)."""
@@ -748,57 +986,92 @@ class AutoCapture:
         except Exception as e:
             print(f"[capture] Stats shot save failed ({name}): {e}")
 
-    def _move_buffer(self, name: str, screenshots_dir: str):
-        """Move all phase screenshots (full + crop) to the run screenshots folder."""
-        import shutil
-        moved = 0
-        for phase_name in ['readyup', 'run', 'deploying']:
-            # Move full screenshot
-            buf_path = os.path.join(self.recordings_dir, f"{name}_buf_{phase_name}.jpg")
-            if os.path.exists(buf_path):
-                try:
-                    shutil.move(buf_path, os.path.join(screenshots_dir, f"{phase_name}.jpg"))
-                    moved += 1
-                except Exception as e:
-                    print(f"[capture] Failed to move {phase_name}.jpg buffer: {e}")
-            # Move crop
-            crop_path = os.path.join(self.recordings_dir, f"{name}_buf_{phase_name}_crop.jpg")
-            if os.path.exists(crop_path):
-                try:
-                    shutil.move(crop_path, os.path.join(screenshots_dir, f"{phase_name}_crop.jpg"))
-                except Exception as e:
-                    print(f"[capture] Failed to move {phase_name}_crop.jpg buffer: {e}")
-        # Move character model + face crops (from deploying phase)
-        for crop_name in ['character_crop', 'face_crop']:
-            buf_path = os.path.join(self.recordings_dir, f"{name}_buf_{crop_name}.jpg")
-            if os.path.exists(buf_path):
-                try:
-                    shutil.move(buf_path, os.path.join(screenshots_dir, f"{crop_name}.jpg"))
-                except Exception as e:
-                    print(f"[capture] Failed to move {crop_name}.jpg buffer: {e}")
-        # Also move legacy numbered files if they exist
-        for i in range(1, 4):
-            buf_path = os.path.join(self.recordings_dir, f"{name}_buf_{i}.jpg")
-            if os.path.exists(buf_path):
-                try:
-                    shutil.move(buf_path, os.path.join(screenshots_dir, f"{name}_{i}.jpg"))
-                    moved += 1
-                except Exception as e:
-                    print(f"[capture] Failed to move numbered buffer {i}: {e}")
-        return moved
+    def _capture_evidence_burst(self, screenshots_dir: str, kind: str):
+        cancelled = self._evidence_cancel
+        is_stats = kind == "stats"
+        save = self._save_stats_shot if is_stats else self._save_deploy_shot
+
+        def capture(number):
+            if cancelled.is_set():
+                return
+            frame = self._get_fresh_frame()
+            if frame:
+                # Finalization sets this run's event under the same lock. A
+                # frame that arrives after stop can never reach the old folder.
+                with self._recording_lock:
+                    if not cancelled.is_set():
+                        save(screenshots_dir, f"{kind}_{number}", frame)
+
+        def remaining():
+            try:
+                delays = (1.0, 1.5) if is_stats else (2.0, 2.0)
+                for number, delay in enumerate(delays, start=2):
+                    if cancelled.wait(delay):
+                        return
+                    capture(number)
+            finally:
+                if is_stats:
+                    with self._recording_lock:
+                        if not cancelled.is_set():
+                            self._stats_burst_finished = True
+
+        capture(1)
+        if not cancelled.is_set():
+            threading.Thread(target=remaining, daemon=True).start()
+
 
     def _handle_detection(self, result: dict | None):
-        """Process OCR detection result — act on first match, no debounce.
+        """Apply a lifecycle observation and retain the cue across a match boundary.
 
         Detection runs on region crops, so saves fetch a full frame on demand:
         the latest cached preview frame for static lobby screens (ready_up/
         run/deploying), or a fresh on-demand frame from the recorder for
         one-shot transitions (deploy/endgame/stats) where staleness matters.
         """
-        det_type = result['type'] if result else None
+        if result and result.get("type"):
+            # Serialize each accepted transition and its first evidence image
+            # with watchdog recovery and finalization.
+            with self._recording_lock:
+                kind = result["type"]
+                ending = self._recording and self._postgame_deadline is not None
+                if ending and kind == "deploy":
+                    if not has_deployment_context(result.get("text", "")):
+                        return  # A map name can still be visible on the old report.
+                    # One acquisition can be the first map card of the next
+                    # run while the previous run's scorecard burst is closing.
+                    with self._guard_recording_start():
+                        self._stop_recording()
+                        if not self._recording:
+                            self._handle_detection_locked(result)
+                    return
+                if self._recording and (kind in ("prepare", "select_zone", "ready_up")
+                                        or (kind == "searching" and self._scan_state == "endgame")):
+                    self._stop_recording()
+                    if self._recording:
+                        return
+                    self._reset_loadout(result.get("captured_at", time.monotonic()))
+                self._handle_detection_locked(result)
 
-        if not det_type:
-            return
+    def _handle_detection_locked(self, result: dict):
+        det_type = result["type"]
+        method = result.get("method", "region_ocr")
+        if method == "full_frame_anchor":
+            self._observation_at = result["captured_at"]
+        if not self._recording:
+            self._observe_loadout(det_type, result.get("captured_at", time.monotonic()))
+
+        # Confirmation comes from a second fresh crop, not a color threshold.
+        if det_type in ('endgame', 'exfiltrated', 'eliminated'):
+            observed_at = result.get("captured_at", self._recorder.regions_captured_at or time.monotonic())
+            previous = self._pending_transition
+            window = 15 if method == self._pending_transition_method == "full_frame_anchor" else 5
+            self._pending_transition = (det_type, observed_at)
+            self._pending_transition_method = method
+            if previous is None or previous[0] != det_type or not 0 < observed_at - previous[1] <= window:
+                return
+        else:
+            self._pending_transition = None
+            self._pending_transition_method = None
 
         # A failed encoder stays failed for the rest of that run. Otherwise
         # recurring in-run HUD detections create a start/fail/restart loop.
@@ -811,42 +1084,44 @@ class AutoCapture:
 
         # --- State transitions (simple toggle between 3 OCR regions) ---
         prev_state = self._scan_state
-        if det_type in ('searching', 'run', 'deploying'):
+        started_now = False
+        if det_type in ('searching', 'run', 'deploying', 'ready_up'):
             self._scan_state = 'deploy'    # Matchmaking started → watch for map name
-        elif det_type == 'deploy':
-            self._scan_state = 'endgame'   # Map found → watch for RUN_COMPLETE
-        elif det_type == 'in_run':
-            self._scan_state = 'endgame'   # Late attach → record remainder of active run
+        elif det_type in ('deploy', 'in_run'):
+            if not self._recording:
+                if det_type == 'in_run' and self._recording_failure_latched:
+                    return
+                if det_type == 'deploy':
+                    self._recording_failure_latched = None
+                self._start_recording()
+                if not self._recording:
+                    # The helper can disappear while OCR is reading the card.
+                    # Keep looking for the start until a recording is open.
+                    return
+                started_now = True
+            self._scan_state = 'endgame'
         elif det_type == 'endgame':
             # Ignore false endgame during deploy/loading — require at least 30s of recording
             if self._recording and (time.time() - self._recording_start) < 30:
                 return  # Don't update last_detection either — prevents overlay showing RUN.COMPLETE prematurely
+            if self._postgame_deadline is not None:
+                return  # Repeated banners must not extend the same run.
             self._scan_state = 'postgame'  # Run complete → watch for stats screen
         elif det_type in ('exfiltrated', 'eliminated'):
             self._scan_state = 'lobby'     # Stats captured → watch lobby for PREPARE
+        elif det_type in ('prepare', 'select_zone'):
+            self._scan_state = 'lobby'
 
         # Only update last_detection AFTER guard checks pass
+        self._last_detection_evidence = {"method": method, "captured_at": self._observation_at}
         self._last_detection = det_type
         if self._scan_state != prev_state:
             self._state_changed_at = time.time()
-
-        # Stable lobby states while recording mean the run has ended. Stop on
-        # all of them so a missed postgame screen cannot leave capture running.
-        if self._recording and det_type in ('prepare', 'select_zone', 'ready_up'):
-            print(f"[capture] Detected {det_type.upper()} while recording -- stopping recording")
-            self._stop_recording()
-            return
+            self._recorder.set_detection_state(self._scan_state)
 
         # --- LATE ATTACH: begin recording if RunLog launched mid-match -------
-        if det_type == 'in_run' and not self._recording:
-            if self._recording_failure_latched:
-                print(
-                    "[capture] Late-attach suppressed for this run after capture failure: "
-                    f"{self._recording_failure_latched}"
-                )
-                return
-            print("[capture] Active-run HUD detected after launch -- starting late-attach recording")
-            self._start_recording()
+        if det_type == 'in_run' and started_now:
+            print("[capture] Opened recording from the active-run HUD")
             if self._recording_path:
                 try:
                     from .main import get_or_create_session
@@ -860,38 +1135,18 @@ class AutoCapture:
                     os.makedirs(screenshots_dir, exist_ok=True)
                     with open(os.path.join(screenshots_dir, "metadata.json"), "w") as f:
                         _json.dump({"late_attach": True}, f)
+                    self._save_loadout(screenshots_dir)
                 except Exception as e:
                     print(f"[capture] Failed to write late-attach metadata: {e}")
             return
 
-        # --- READY UP / RUN / DEPLOYING: one screenshot per phase ---
-        # Static lobby screens — the latest cached preview frame (≤2s old) is fine.
-        if det_type in ('ready_up', 'run', 'deploying'):
-            frame_jpeg = self.get_latest_frame_jpeg()
-            if frame_jpeg:
-                try:
-                    count = self._save_phase_screenshot('readyup', det_type, frame_jpeg)
-                    slot = self._PHASE_SLOTS.get(det_type, '?')
-                    print(f"[capture] Readyup screenshot: slot {slot}/3 ({det_type}), {count} total")
-                except Exception as e:
-                    print(f"[capture] Failed to save readyup screenshot: {e}")
-
-        # --- DEPLOY: 3-shot burst + start recording + move readyup buffer ---
-        elif det_type == 'deploy' and not self._recording:
-            import shutil
+        # --- DEPLOY: start the run and save its deployment and loadout evidence ---
+        if det_type == 'deploy' and started_now:
             import json as _json
             map_name = result.get('map_name', 'Unknown')
             map_variant = result.get('map_variant')
-            if map_name.upper() == 'DIRE MARSH':
-                # Prefer the explicit top-right contract chip captured during
-                # ready-up. It is more reliable than assuming that a deploy
-                # OCR miss of the word NIGHT means Day.
-                map_variant = self._detect_buffered_map_variant() or map_variant
             is_ranked = result.get('is_ranked', False)
-            variant_label = f" ({map_variant.upper()})" if map_variant else ""
-            print(f"[capture] Detected deployment: {map_name}{variant_label}{' (RANKED)' if is_ranked else ''} -- starting recording")
-            self._recording_failure_latched = None
-            self._start_recording()
+            print(f"[capture] Opened recording for {map_name}{' (RANKED)' if is_ranked else ''}")
 
             # Write session marker alongside recording
             if self._recording_path:
@@ -907,6 +1162,10 @@ class AutoCapture:
                 os.makedirs(screenshots_dir, exist_ok=True)
 
                 # Save authoritative deployment metadata for the processor.
+                if map_name.upper() == 'DIRE MARSH':
+                    # Read the buffered contract chip after the first video
+                    # frame is secured. Variant metadata can wait for OCR.
+                    map_variant = self._detect_buffered_map_variant() or map_variant
                 # Variant is a separate dimension: map_name remains
                 # "Dire Marsh" so the parent map can aggregate both.
                 metadata = {
@@ -928,35 +1187,15 @@ class AutoCapture:
                 with open(os.path.join(screenshots_dir, "metadata.json"), "w") as f:
                     _json.dump(metadata, f)
 
-                # Shot 1: fresh frame now (may catch contract screen — too early)
-                frame_jpeg = self._get_fresh_frame()
-                if frame_jpeg:
-                    self._save_deploy_shot(screenshots_dir, "deploy_1", frame_jpeg)
-                    print(f"[capture] Deploy shot 1/3 saved: {map_name}")
+                self._capture_evidence_burst(screenshots_dir, "deploy")
 
-                # Shots 2 & 3: fresh on-demand frames, 2s apart (like stats)
-                def _delayed_deploy_shots():
-                    time.sleep(2.0)
-                    frame2 = self._get_fresh_frame()
-                    if frame2:
-                        self._save_deploy_shot(screenshots_dir, "deploy_2", frame2)
-                        print(f"[capture] Deploy shot 2/3 saved")
-                    time.sleep(2.0)
-                    frame3 = self._get_fresh_frame()
-                    if frame3:
-                        self._save_deploy_shot(screenshots_dir, "deploy_3", frame3)
-                        print(f"[capture] Deploy shot 3/3 saved")
-
-                threading.Thread(target=_delayed_deploy_shots, daemon=True).start()
-
-                # Move readyup buffer to run folder (3 shots)
-                readyup_moved = self._move_buffer('readyup', screenshots_dir)
-                print(f"[capture] Moved {readyup_moved} readyup screenshots")
+                self._save_loadout(screenshots_dir)
 
         # --- ENDGAME: single screenshot + log timestamp ---
         elif det_type == 'endgame' and self._recording:
-            elapsed = time.time() - self._recording_start
+            elapsed = max(0.0, self._observation_at - self._recording_monotonic_start)
             self._endgame_timestamp = elapsed
+            self._postgame_deadline = time.monotonic() + self._STATE_TIMEOUTS["postgame"]
             self._recorder.set_ocr_fast(True)
             print(f"[capture] RUN_COMPLETE at {elapsed:.1f}s into recording")
 
@@ -981,39 +1220,18 @@ class AutoCapture:
                     print(f"[capture] Damage crop failed: {e}")
 
         # --- POSTGAME: stats screenshot (exfiltrated/eliminated) ---
-        elif det_type in ('exfiltrated', 'eliminated') and self._recording:
+        elif det_type in ('exfiltrated', 'eliminated') and self._recording and not self._stats_captured:
+            self._stats_captured = True
+            # Three two-second frame requests plus the 1s and 1.5s gaps fit
+            # inside ten seconds. A completed burst can close on the next tick.
+            self._postgame_deadline = time.monotonic() + 10.0
+            self._recorder.set_ocr_fast(False)
             print(f"[capture] Detected {det_type.upper()} — saving stats screenshots (3-shot burst)")
             if self._recording_path:
                 screenshots_dir = os.path.join(os.path.dirname(self._recording_path), "screenshots")
                 os.makedirs(screenshots_dir, exist_ok=True)
 
-                # Shot 1: fresh frame now (banner screen)
-                frame_jpeg = self._get_fresh_frame()
-                if frame_jpeg:
-                    self._save_stats_shot(screenshots_dir, "stats_1", frame_jpeg)
-                    print(f"[capture] Stats shot 1/3 saved ({det_type})")
-
-                # Shots 2 & 3: faster timing to catch stats before player clicks to PROGRESS
-                def _delayed_stats_shots():
-                    # Shot 2: wait ~1s for stats animation to complete
-                    time.sleep(1.0)
-                    frame2 = self._get_fresh_frame()
-                    if frame2:
-                        self._save_stats_shot(screenshots_dir, "stats_2", frame2)
-                        print(f"[capture] Stats shot 2/3 saved")
-                    # Shot 3: wait another ~1.5s
-                    time.sleep(1.5)
-                    frame3 = self._get_fresh_frame()
-                    if frame3:
-                        self._save_stats_shot(screenshots_dir, "stats_3", frame3)
-                        print(f"[capture] Stats shot 3/3 saved")
-
-                threading.Thread(target=_delayed_stats_shots, daemon=True).start()
-
-        # --- PREPARE: stop recording (back in lobby) ---
-        elif det_type == 'prepare' and self._recording:
-            print(f"[capture] Detected PREPARE -- stopping recording")
-            self._stop_recording()
+                self._capture_evidence_burst(screenshots_dir, "stats")
 
         # --- SEARCHING: visual only, no action needed ---
         elif det_type == 'searching':
@@ -1023,11 +1241,26 @@ class AutoCapture:
 
     def _start_recording(self):
         """Serialize start transitions across OCR, watchdog, and API threads."""
-        with self._recording_lock:
+        with self._recording_lock, self._guard_recording_start():
             return self._start_recording_locked()
+
+    @contextmanager
+    def _guard_recording_start(self):
+        previous = self._starting_capture
+        self._starting_capture = True
+        try:
+            if not previous and self._processing_gate_active("p1"):
+                self._release_ocr_model()
+            yield
+        finally:
+            self._starting_capture = previous
+            if not previous:
+                self._notify_p1_workers()
 
     def _start_recording_locked(self):
         """Start recording via Rust binary, using settings from config."""
+        if self._recording:
+            return
         if self._recording_failure_latched:
             print(
                 "[capture] Recording start suppressed until the next lobby/deploy cycle: "
@@ -1045,6 +1278,11 @@ class AutoCapture:
         fps = get_config_value("fps") or 30
         resolution = get_config_value("resolution") or "1440p"
         audio_enabled = get_config_value("audio_capture")
+        self._capture_kind = get_config_value("capture_mode") or "video"
+        self._stats_captured = False
+        self._evidence_cancel = threading.Event()
+        self._postgame_deadline = None
+        self._stats_burst_finished = False
         if audio_enabled is None:
             audio_enabled = True
         bitrate = int(bitrate_mbps) * 1_000_000
@@ -1054,48 +1292,51 @@ class AutoCapture:
 
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         run_tag = f"run_{timestamp}"
-        filename = f"{run_tag}.mp4"
+        filename = f"{run_tag}.stats.json" if self._capture_kind == "stats" else f"{run_tag}.mp4"
         # Record directly into the run's clips folder — no move needed later
-        run_folder = os.path.join(self.clips_dir, run_tag)
+        base_tag = run_tag
+        index = 0
+        while True:
+            run_folder = os.path.join(self.clips_dir, run_tag)
+            try:
+                os.mkdir(run_folder)
+                break
+            except FileExistsError:
+                index += 1
+                run_tag = f"{base_tag}_{index}"
+        filename = f"{run_tag}.stats.json" if self._capture_kind == "stats" else f"{run_tag}.mp4"
         os.makedirs(os.path.join(run_folder, "screenshots"), exist_ok=True)
         path = os.path.join(run_folder, filename)
+        self._capture_started_at = datetime.now(timezone.utc).isoformat()
+        self._capture_warning = None
+        self._recording_recoveries = 0
+        self._recording_segments = []
+        self._recording_options = {"bitrate": bitrate, "encoder": encoder, "fps": fps, "target_height": target_height}
+
+        if self._capture_kind == "stats":
+            self._begin_stats_capture(path)
+            return
 
         if self._recorder.start_recording(path, bitrate=bitrate, encoder=encoder, fps=fps, target_height=target_height):
             self._capture_health_error = None
             self._recording_failure_latched = None
             self._low_submit_fps_since = 0.0
             audio_path = path.replace(".mp4", "_audio.wav")
+            native_started_at = self._recorder.recording_started_at or time.monotonic()
             if audio_enabled:
-                self._audio.start(audio_path)
+                self._audio.start(audio_path, video_started_at=native_started_at)
             else:
                 self._audio.status.active = False
                 self._audio.status.path = None
                 self._audio.status.error = "disabled in settings"
             self._recording = True
             self._recording_start = time.time()
+            self._recording_monotonic_start = native_started_at
             self._recording_path = path
+            self._recording_segments = [{"path": filename, "offset_seconds": 0.0,
+                                         "started_at": native_started_at, "geometry": dict(self._recorder.recording_geometry)}]
             self._recent_kill_feed = {}
-            # A prior run's heavy ffmpeg/ffprobe could still be decoding from a
-            # lobby gap. The gate blocks NEW heavy work during a match, but can't
-            # stop in-flight work — drop those children to IDLE/EcoQoS so they
-            # yield to the game (no suspend: a frozen child would trip the parent
-            # subprocess.run timeout and fail the job).
-            try:
-                n = perf.background_inflight_decoders(os.getpid())
-                if n:
-                    print(f"[capture] Match started — dropped {n} in-flight ffmpeg/ffprobe to background")
-            except Exception:
-                pass
-            # Kill any in-flight Claude CLI upload from a prior run — its bandwidth
-            # contends with the live match's ping, and (unlike ffmpeg) a network
-            # upload can't be deprioritized. The killed worker re-queues the run
-            # (P1) or re-holds it (P2); both resume after the match.
-            try:
-                aborted = cli_registry.abort_all()
-                if aborted:
-                    print(f"[capture] Match started — aborted {aborted} in-flight CLI upload(s) for re-queue")
-            except Exception:
-                pass
+            self._protect_match_from_processing()
             res_label = f"{resolution}" if target_height else "native"
             print(f"[capture] Recording to: {path} ({encoder.upper()}, {bitrate_mbps}Mbps, {fps}fps, {res_label})")
             if self._audio.active:
@@ -1104,23 +1345,120 @@ class AutoCapture:
                 print("[audio] Sidecar disabled in settings")
             self._broadcast_status()
         else:
-            self._capture_health_error = (
+            reason = (
                 self._recorder.last_error or "Rust encoder did not acknowledge recording start"
             )
-            self._recording_failure_latched = self._capture_health_error
-            print(f"[capture] Recording failed to start: {self._capture_health_error}")
-            self._broadcast_status()
+            print(f"[capture] Video unavailable, retaining screenshots: {reason}")
+            self._begin_stats_capture(path.removesuffix(".mp4") + ".stats.json", warning=reason)
 
-    def _maybe_restart_recorder_for_fps(self):
-        """Bounce the recorder if a setting change deferred a restart while
-        recording was active. Safe to call only when self._recording is False."""
-        if not self._running:
+    def _protect_match_from_processing(self):
+        """Give a newly started match priority over this app's previous run."""
+        if not self._processing_gate_active():
             return
-        if not getattr(self._recorder, "fps_restart_pending", False):
+        try:
+            active_encoder = self._recorder._direct_proc
+            excluded = {active_encoder.pid} if active_encoder is not None else set()
+            n = perf.background_inflight_decoders(os.getpid(), exclude_pids=excluded)
+            if n:
+                print(f"[capture] Match started — backgrounded {n} in-flight decoders")
+        except Exception as error:
+            print(f"[capture] Unable to background decoders: {error}")
+        try:
+            aborted = cli_registry.abort_all()
+            if aborted:
+                print(f"[capture] Match started — interrupted {aborted} background jobs for re-queue")
+        except Exception as error:
+            print(f"[capture] Unable to interrupt background jobs: {error}")
+
+    def _begin_stats_capture(self, path: str, warning: str | None = None, *, keep_timeline=False, partial_recording=None):
+        profile = get_game_profile()
+        from .main import get_or_create_session
+        metadata = {
+            "state": "capturing", "game_id": profile["id"], "profile_version": profile["version"],
+            "capture_mode": "stats", "started_at": self._capture_started_at or datetime.now(timezone.utc).isoformat(),
+            "session_id": get_or_create_session(),
+        }
+        if warning:
+            metadata["capture_warning"] = warning
+        if partial_recording:
+            metadata["partial_recording"] = os.path.basename(partial_recording)
+        self._write_manifest(path, metadata)
+        self._capture_kind = "stats"
+        self._capture_warning = warning
+        self._recording = True
+        if not keep_timeline:
+            self._recording_start = time.time()
+            self._recording_monotonic_start = time.monotonic()
+        self._recording_path = path
+        self._capture_health_error = None
+        self._recording_failure_latched = None
+        self._recorder.last_error = None
+        self._recorder.recording_interrupted_reason = None
+        self._recorder.set_stats_active(True)
+        if not keep_timeline:
+            self._protect_match_from_processing()
+        self._broadcast_status()
+
+    def _save_segment_metadata(self, *, incomplete=False):
+        if self._recording_path:
+            self._write_manifest(self._recording_path + ".segments.json", {
+                "schema_version": 1, "segments": self._recording_segments,
+                "recoveries": self._recording_recoveries, "incomplete": incomplete,
+            })
+
+    def _recover_recording_segment(self):
+        with self._recording_lock:
+            if not self._recording or self._capture_kind != "video":
+                return
+            reason = self._recorder.recording_interrupted_reason
+            can_resume = self._recorder.recording_interrupted_recoverable
+            self._broadcast_status()
+            result = self._recorder.stop_recording(timeout=20)
+            if result and self._recording_segments:
+                self._recording_segments[-1]["duration_seconds"] = result.get("duration")
+            canonical = self._recording_path
+            if result and result.get("finalized") and can_resume and self._recorder.is_running:
+                number = len(self._recording_segments) + 1
+                segment = os.path.splitext(canonical)[0] + f"_part_{number:03d}.mp4"
+                while os.path.exists(segment):
+                    number += 1
+                    segment = os.path.splitext(canonical)[0] + f"_part_{number:03d}.mp4"
+                if self._recorder.start_recording(segment, **self._recording_options):
+                    started_at = self._recorder.recording_started_at
+                    self._recording_segments.append({
+                        "path": os.path.basename(segment), "started_at": started_at,
+                        "offset_seconds": max(0.0, started_at - self._recording_monotonic_start),
+                        "geometry": dict(self._recorder.recording_geometry),
+                    })
+                    self._recording_recoveries += 1
+                    self._capture_warning = f"Recording recovered after {reason}"
+                    self._low_submit_fps_since = 0
+                    self._save_segment_metadata()
+                    self._broadcast_status()
+                    return
+            self._save_segment_metadata(incomplete=True)
+            self._audio.stop()
+            self._recorder._send_command({"cmd": "stop"})
+            partial = canonical if result and result.get("finalized") and os.path.exists(canonical) else None
+            self._begin_stats_capture(
+                canonical.removesuffix(".mp4") + ".stats.json", warning=f"Video interrupted: {reason}",
+                keep_timeline=True, partial_recording=partial,
+            )
+
+    def _maybe_restart_idle_recorder(self):
+        """Apply deferred settings and release retained encoder resources between matches."""
+        if not self._running or self._recording or self._starting_capture:
             return
+        fps_changed = getattr(self._recorder, "fps_restart_pending", False)
+        recycle = getattr(self._recorder, "resource_restart_pending", False)
+        if not (fps_changed or recycle):
+            return
+        if self._recorder.recording or (recycle and self._audio.active):
+            return  # A native recording or timed-out audio writer is still active.
         self._recorder.fps_restart_pending = False
         try:
-            print("[capture] Restarting recorder to apply deferred fps change")
+            reason = "release retained encoder handles" if recycle else "apply deferred fps change"
+            print(f"[capture] Restarting idle recorder to {reason}")
             with self._recorder_restart_lock:
                 self._recorder.stop()
                 self._recorder.start()
@@ -1129,14 +1467,15 @@ class AutoCapture:
 
     def restart_recorder(self):
         """Apply process-level recorder settings through the backend owner."""
-        if not self._running:
-            return False
-        if self._recording or self._recorder.recording:
-            self._recorder.fps_restart_pending = True
-            return False
-        with self._recorder_restart_lock:
-            self._recorder.stop()
-            return self._recorder.start()
+        with self._recording_lock:
+            if not self._running:
+                return False
+            if self._recording or self._recorder.recording:
+                self._recorder.fps_restart_pending = True
+                return False
+            with self._recorder_restart_lock:
+                self._recorder.stop()
+                return self._recorder.start()
 
     def _stop_recording(self, failure_reason: str | None = None):
         """Serialize stop/finalize transitions across every backend owner."""
@@ -1145,6 +1484,24 @@ class AutoCapture:
 
     def _stop_recording_locked(self, failure_reason: str | None = None):
         """Stop recording and queue the file for processing."""
+        if not self._recording:
+            return
+        try:
+            self._finalize_capture(failure_reason)
+        finally:
+            # A failed MP4 can still produce scorecards. Release older work
+            # after this capture's recovery/queue step, including early exits.
+            if not self._recording:
+                self._release_held_phase2()
+
+    def _finalize_capture(self, failure_reason: str | None):
+        self._evidence_cancel.set()
+        self._postgame_deadline = None
+        self._stats_burst_finished = False
+        self._reset_loadout(time.monotonic())
+        if self._capture_kind == "stats":
+            self._finish_stats_capture(failure_reason)
+            return
         filepath = self._recording_path
         endgame_ts = self._endgame_timestamp
         wall_duration = (
@@ -1175,35 +1532,44 @@ class AutoCapture:
         duration = float(
             (stop_result or {}).get("duration") or wall_duration
         )
+        segment_duration = duration
+        if len(self._recording_segments) > 1:
+            self._recording_segments[-1]["duration_seconds"] = segment_duration
+            self._save_segment_metadata(incomplete=bool(failure_reason))
+            duration = wall_duration
 
         self._recording = False
         self._low_submit_fps_since = 0.0
+        self._notify_p1_workers()
         self._drain_p2_waiting()
         self._recording_start = 0
+        self._recording_monotonic_start = 0.0
         self._recording_path = None
         self._scan_state = 'lobby'
+        self._recorder.set_detection_state('lobby')
         self._endgame_timestamp = None
         self._selected_crew_size = None
         self._selected_crew_size_at = 0
 
         if not filepath:
             print("[capture] No recording path, skipping.")
-            self._maybe_restart_recorder_for_fps()
+            self._maybe_restart_idle_recorder()
             return
 
-        # Rust has explicitly acknowledged finalization at this point. Drain a
-        # deferred fps-change restart before post-run processing begins.
-        self._maybe_restart_recorder_for_fps()
+        # Native writer and sidecar have finished; this is the between-match
+        # restart point for deferred settings and driver-resource cleanup.
+        self._maybe_restart_idle_recorder()
 
         if not os.path.exists(filepath):
             failure_reason = failure_reason or f"Recording file not found: {filepath}"
             self._capture_health_error = failure_reason
             print(f"[capture] {failure_reason}")
+            self._queue_stopped_screenshots(filepath, duration, failure_reason)
             self._broadcast_status()
             return
 
         file_size = os.path.getsize(filepath)
-        if file_size < 1024 * 1024:  # Less than 1MB = corrupt or empty
+        if file_size <= 0 or (stop_result and int(stop_result.get("frames", 0)) <= 0):
             failure_reason = failure_reason or (
                 f"Recording too small ({file_size} bytes)"
             )
@@ -1217,7 +1583,7 @@ class AutoCapture:
             submitted_fps = float(stop_result.get("fps") or 0)
             captured_frames = int(stop_result.get("captured_frames") or 0)
             submitted_frames = int(stop_result.get("frames") or 0)
-            capture_fps = captured_frames / duration if duration > 0 else 0
+            capture_fps = captured_frames / segment_duration if segment_duration > 0 else 0
             submission_ratio = (
                 submitted_frames / captured_frames if captured_frames > 0 else 0
             )
@@ -1260,6 +1626,10 @@ class AutoCapture:
                 f"[capture] Recording rejected by health checks: {failure_reason} "
                 f"({file_size / (1024*1024):.1f}MB)"
             )
+            self._queue_stopped_screenshots(
+                filepath, duration, failure_reason,
+                partial_recording=filepath if stop_result and stop_result.get("finalized") and file_size > 0 else None,
+            )
             self._broadcast_status()
             return
 
@@ -1294,26 +1664,65 @@ class AutoCapture:
         self._process_queue.put(filepath)
         self._broadcast_status()
 
-        # Release any P2 jobs that were held while this match was recording.
-        # Only drain when auto_p2 is on — if it's off, the user has explicitly
-        # chosen to hold them and we respect that.
-        if self._auto_p2:
-            with self._p2_active_lock:
-                held = self._p2_held[:]
-                self._p2_held.clear()
-            for held_filepath, held_run_id in held:
-                print(f"[p2] Recording stopped — releasing held run #{held_run_id}")
-                self._submit_phase2(held_filepath, held_run_id)
-
     # -- Processing queue tracking -------------------------------------
 
-    def _add_processing_item(self, filepath: str, duration: float, skip_thumbnail: bool = False):
+    @staticmethod
+    def _write_manifest(path: str, metadata: dict):
+        temporary = path + ".tmp"
+        with open(temporary, "w", encoding="utf-8") as stream:
+            json.dump(metadata, stream, indent=2)
+        os.replace(temporary, path)
+
+    def _finish_stats_capture(self, failure_reason: str | None = None):
+        path = self._recording_path
+        duration = max(0, time.time() - self._recording_start)
+        self._recorder.set_ocr_fast(False)
+        self._recorder.set_stats_active(False)
+        self._recorder.set_detection_state('lobby')
+        self._recording = False
+        self._notify_p1_workers()
+        self._recording_start = 0
+        self._recording_monotonic_start = 0.0
+        self._recording_path = None
+        self._scan_state = 'lobby'
+        self._endgame_timestamp = None
+        if path:
+            with open(path, encoding="utf-8") as stream:
+                metadata = json.load(stream)
+            metadata.update(state="complete", duration_seconds=round(duration, 1))
+            if failure_reason:
+                metadata["capture_error"] = failure_reason
+            self._write_manifest(path, metadata)
+            self._add_processing_item(path, duration, skip_thumbnail=True)
+            self._process_queue.put(path)
+        self._maybe_restart_idle_recorder()
+        self._drain_p2_waiting()
+        self._broadcast_status()
+
+    def _queue_stopped_screenshots(self, video_path: str, duration: float, reason: str, partial_recording=None):
+        """Retain result evidence even when the requested video cannot be finalized."""
+        from .main import get_or_create_session
+        profile = get_game_profile()
+        manifest = video_path.removesuffix(".mp4") + ".stats.json"
+        metadata = {
+            "state": "complete", "game_id": profile["id"], "profile_version": profile["version"],
+            "started_at": self._capture_started_at or datetime.now(timezone.utc).isoformat(),
+            "duration_seconds": duration, "session_id": get_or_create_session(), "capture_warning": reason,
+        }
+        if partial_recording:
+            metadata["partial_recording"] = os.path.basename(partial_recording)
+        self._write_manifest(manifest, metadata)
+        self._capture_warning = reason
+        self._add_processing_item(manifest, duration, skip_thumbnail=True)
+        self._process_queue.put(manifest)
+
+    def _add_processing_item(self, filepath: str, duration: float | None, skip_thumbnail: bool = False):
         """Add a recording to the processing items list immediately."""
         filename = os.path.basename(filepath)
 
         created_at = None
         try:
-            ts_str = filename.replace("run_", "").replace(".mp4", "")
+            ts_str = filename.replace("run_", "").replace(".stats.json", "").replace(".mp4", "")
             dt = datetime.strptime(ts_str, "%Y%m%d_%H%M%S")
             created_at = dt.isoformat()
         except ValueError:
@@ -1332,7 +1741,7 @@ class AutoCapture:
                 "path": filepath,
                 "status": "queued",
                 "run_id": None,
-                "duration_seconds": round(duration),
+                "duration_seconds": round(duration) if duration is not None else None,
                 "created_at": created_at,
                 "thumbnail": None,
                 "file_size_mb": file_size_mb,
@@ -1341,39 +1750,48 @@ class AutoCapture:
         if not skip_thumbnail:
             self._generate_thumbnail(filepath, duration)
 
-    def _generate_thumbnail(self, filepath: str, duration: float):
-        """Generate thumbnail in background — updates the processing item when done."""
-        filename = os.path.basename(filepath)
-        run_dir = os.path.dirname(filepath)  # clips/run_XXX/
+    def _generate_thumbnail(self, filepath: str, duration: float | None):
+        """Publish the queue thumbnail from the same guarded pool as other media work."""
+        from pathlib import Path
+        from .highlight_media import write_media
 
-        def _gen_thumb():
-            thumb_name = filename.replace(".mp4", "_thumb.jpg")
-            thumb_path = os.path.join(run_dir, thumb_name)
-            if not (os.path.exists(thumb_path) and os.path.getsize(thumb_path) > 5000):
-                endgame_jpg = os.path.join(run_dir, "screenshots", "endgame.jpg")
-                if os.path.exists(endgame_jpg):
-                    import shutil
-                    shutil.copy2(endgame_jpg, thumb_path)
-                else:
-                    try:
-                        seek = max(1, int(duration * 0.5))
-                        subprocess.run(
-                            ['ffmpeg', '-y', '-hide_banner', '-loglevel', 'error',
-                             '-ss', str(seek), '-i', filepath,
-                             '-vframes', '1', '-vf', 'scale=384:-1',
-                             '-q:v', '5', thumb_path],
-                            capture_output=True, timeout=15,
-                        )
-                    except Exception:
-                        pass
-            if os.path.exists(thumb_path) and os.path.getsize(thumb_path) > 5000:
+        source = Path(filepath).absolute()
+        if source.suffix.lower() != ".mp4":
+            return
+        thumb = source.with_name(source.stem + "_thumb.jpg")
+
+        def generate():
+            if not thumb.is_file() or thumb.stat().st_size <= 5000:
+                endgame = source.parent / "screenshots" / "endgame.jpg"
+                if endgame.is_file():
+                    self._copy_endgame_thumbnail(endgame, thumb)
+                elif source.is_file():
+                    seek = max(1, int((duration or 0) * 0.5))
+                    write_media(
+                        ['ffmpeg', '-y', '-hide_banner', '-loglevel', 'error', '-threads', '1',
+                         '-filter_threads', '1', '-ss', str(seek), '-i', str(source),
+                         '-frames:v', '1', '-vf', 'scale=384:-1', '-q:v', '5', '-threads', '1'],
+                        thumb, timeout=15,
+                    )
+            if thumb.is_file() and thumb.stat().st_size > 5000:
                 with self._processing_lock:
                     for item in self._processing_items:
-                        if item["file"] == filename:
-                            item["thumbnail"] = thumb_name
+                        if item["file"] == source.name:
+                            item["thumbnail"] = thumb.name
                             break
 
-        threading.Thread(target=_gen_thumb, daemon=True).start()
+        self._run_asset_job(thumb, generate, background=True, queue_filename=source.name)
+
+    @staticmethod
+    def _copy_endgame_thumbnail(image, thumb):
+        import shutil
+        import uuid
+        temporary = thumb.with_name(f".runlog-{uuid.uuid4().hex}.jpg")
+        try:
+            shutil.copy2(image, temporary)
+            temporary.replace(thumb)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def _update_processing_item(self, filepath: str, status: str, run_id: int | None = None, detail: str | None = None, p1_failed: bool | None = None, p2_failed: bool | None = None):
         filename = os.path.basename(filepath)
@@ -1436,12 +1854,16 @@ class AutoCapture:
         print(f"[capture] Auto P{phase} set to {enabled}")
         # When re-enabling P2, drain held items
         if phase == 2 and enabled:
-            with self._p2_active_lock:
-                held = self._p2_held[:]
-                self._p2_held.clear()
-            for filepath, run_id in held:
-                self._submit_phase2(filepath, run_id)
-                print(f"[capture] Released held P2 run #{run_id}")
+            self._release_held_phase2()
+
+    def _release_held_phase2(self):
+        if not self._auto_p2 or self._recording:
+            return
+        with self._p2_active_lock:
+            held = self._p2_held[:]
+            self._p2_held.clear()
+        for filepath, run_id in held:
+            self._submit_phase2(filepath, run_id)
 
     def set_pause_processing_while_game_running(self, enabled: bool):
         """Backward-compatible mapping for older frontends."""
@@ -1452,14 +1874,75 @@ class AutoCapture:
         if mode not in ("recording", "game", "off"):
             mode = "recording"
         self._processing_guard_mode = mode
+        if self._processing_gate_active("p1"):
+            self._release_ocr_model()
+        self._notify_p1_workers()
         if not self._processing_gate_active():
             self._drain_p2_waiting()
         self._broadcast_status()
         return self.get_status()
 
     def _heavy_processing_blocked_by_game(self) -> bool:
-        """True only in full-game mode while Marathon is visible."""
-        return self._processing_guard_mode == "game" and self._recorder.window_name is not None
+        """Protect an already-running game before WGC delivers its first frame."""
+        return self._processing_guard_mode == "game" and (
+            self._recorder.window_name is not None or self._game_process_running
+        )
+
+    def _refresh_game_process_state(self):
+        """Probe only from the watchdog, keeping status/settings requests nonblocking."""
+        was_running = self._game_process_running
+        if self._recorder.window_name is not None:
+            self._game_process_running = True
+        else:
+            from .wasapi_loopback import find_process_id
+            self._game_process_running = any(
+                find_process_id(name) is not None for name in get_game_profile()["process_names"]
+            )
+        if self._game_process_running and not was_running and self._processing_guard_mode == "game":
+            self._release_ocr_model()
+        if not self._game_process_running:
+            self._notify_p1_workers()
+
+    def _notify_p1_workers(self):
+        with self._p1_condition:
+            self._p1_condition.notify_all()
+
+    def _p1_checkpoint(self, filename, generation):
+        self._worker_checkpoint(filename, generation, "p1")
+
+    def _should_interrupt_work(self, filename, generation, phase):
+        return (generation is not self._p1_generation or not self._running
+                or filename in self._dismissed_files or self._processing_gate_active(phase))
+
+    def _worker_checkpoint(self, filename, generation, phase, pause_key=None):
+        paused = self._p2_paused if phase == "p2" else self._p1_paused
+        pause_key = filename if pause_key is None else pause_key
+        def cancelled():
+            return (generation is not self._p1_generation or not self._running
+                    or filename in self._dismissed_files)
+
+        def check_cancelled():
+            if cancelled():
+                raise ProcessingCancelled(retry_on_restart=filename not in self._dismissed_files)
+
+        with self._p1_condition:
+            check_cancelled()
+            if not self._processing_gate_active(phase):
+                return
+            paused.add(pause_key)
+        try:
+            # Publishing status can acquire other locks. Do it outside the
+            # condition, then recheck the gate before sleeping to avoid a lost wake.
+            if phase == "p1":
+                self._release_ocr_model()
+            self._broadcast_status()
+            with self._p1_condition:
+                self._p1_condition.wait_for(lambda: cancelled() or not self._processing_gate_active(phase))
+                check_cancelled()
+        finally:
+            with self._p1_condition:
+                paused.discard(pause_key)
+            self._broadcast_status()
 
     def _processing_gate_active(self, phase: str = "p2") -> bool:
         """True when new work should be held to protect gameplay.
@@ -1472,7 +1955,7 @@ class AutoCapture:
         """
         if self._processing_guard_mode == "off":
             return False
-        if self._recording:
+        if self._recording or self._starting_capture:
             return True
         return self._heavy_processing_blocked_by_game()
 
@@ -1480,12 +1963,13 @@ class AutoCapture:
         """Remove an item from the processing queue entirely without processing it."""
         # Mark for dispatcher to skip if still in _process_queue
         self._dismissed_files.add(filename)
+        self._notify_p1_workers()
         # Remove from P2 waiting and held lists
         with self._p2_active_lock:
             self._p2_waiting = [(f, r) for f, r in self._p2_waiting if os.path.basename(f) != filename]
             self._p2_held = [(f, r) for f, r in self._p2_held if os.path.basename(f) != filename]
         # Write persistent .dismissed marker next to the recording
-        run_tag = filename.replace(".mp4", "")
+        run_tag = filename.replace(".stats.json", "").replace(".mp4", "")
         run_dir = os.path.join(self.clips_dir, run_tag)
         if os.path.isdir(run_dir):
             try:
@@ -1493,7 +1977,7 @@ class AutoCapture:
             except Exception:
                 pass
             # Clean up marker files so the recording isn't re-queued
-            for ext in ('.p1done', '.encoded', '.endgame', '.session', '.events'):
+            for ext in ('.p1done', '.encoded', '.endgame', '.session', '.events', '.reprocess'):
                 marker_path = os.path.join(run_dir, filename + ext)
                 if os.path.exists(marker_path):
                     try:
@@ -1512,69 +1996,193 @@ class AutoCapture:
             self.dismiss_item(filename)
         print(f"[capture] Dismissed {len(failed)} failed item(s)")
 
-    def _generate_recording_assets(self, filepath: str, background: bool = False):
-        """Generate thumbnail + sprite sheet for a full-run recording.
+    def _required_work_pending_locked(self):
+        """Whether an active or enabled queued job needs priority; caller owns _p2_active_lock."""
+        return bool(self._p2_active or self._p1_processing
+                or (self._auto_p1 and not self._process_queue.empty())
+                or (self._auto_p2 and (self._p2_waiting or self._p2_held)))
 
-        Idempotent: each artifact is skipped if it already exists. Safe to call
-        as soon as the heavy-media gate allows it, either during Phase 2
-        finalization or from the recording-asset endpoint for older/missing
-        assets.
-        """
-        filepath = os.path.abspath(filepath)
-
-        if background:
+    def _drain_full_previews(self):
+        """Admit one optional full-recording preview when the required backlog is clear."""
+        if not self._pending_full_previews or not self._running or self._processing_gate_active():
+            return
+        executor = self._p2_executor
+        if executor is None:
+            return
+        with self._p2_active_lock:
+            if self._required_work_pending_locked():
+                return
             with self._asset_lock:
-                if filepath in self._asset_generating:
+                if self._active_full_preview is not None or not self._pending_full_previews:
                     return
-                self._asset_generating.add(filepath)
+                # Only the dispatcher can account for a P1 future it submitted
+                # before that future entered _p1_processing. Wake that owner
+                # when a required job or the preceding preview frees the lane.
+                if self._dispatcher_thread is not None and threading.current_thread() is not self._dispatcher_thread:
+                    self._process_queue.activity.set()
+                    return
+                key = next(iter(self._pending_full_previews))
+                generation, run = self._pending_full_previews.pop(key)
+                self._active_full_preview = key
 
-            def _run():
-                try:
-                    self._generate_recording_assets(filepath)
-                finally:
+        def start_when_free():
+            # A thumbnail can occupy the pool between admission and execution.
+            # Keep the reservation but free this slot if required work arrived.
+            with self._p2_active_lock:
+                if self._required_work_pending_locked():
                     with self._asset_lock:
-                        self._asset_generating.discard(filepath)
+                        if self._running and generation is self._p1_generation:
+                            self._pending_full_previews[key] = (generation, run)
+                            self._active_full_preview = None
+                            return
+            run()
 
-            threading.Thread(target=_run, daemon=True).start()
-            return
-
-        import shutil
-        if not os.path.exists(filepath):
-            return
-
-        run_dir = os.path.dirname(filepath)
         try:
-            probe = subprocess.run(
+            executor.submit(start_when_free)
+        except RuntimeError:
+            with self._asset_lock:
+                if self._active_full_preview == key:
+                    self._active_full_preview = None
+                    self._asset_generating.discard(key)
+
+    def _run_asset_job(self, target, generate, *, background, queue_filename=None, full_preview=False,
+                       replace_pending=False):
+        """Deduplicate an asset task, schedule it, and cancel or park its own media child."""
+        from .processing_control import controlled_work_active
+
+        key = os.path.normcase(str(target))
+        owner = queue_filename or key
+        inline = controlled_work_active() and not background and not full_preview
+        if inline:
+            checkpoint()
+
+        def independent_checkpoint():
+            if manual and generation is self._p1_generation and not self._running:
+                return
+            self._worker_checkpoint(owner, generation, "p2", pause_key=key)
+
+        def independent_interrupted():
+            if manual and generation is self._p1_generation and not self._running:
+                return False
+            return self._should_interrupt_work(owner, generation, "p2")
+
+        def release():
+            with self._asset_lock:
+                self._asset_generating.discard(key)
+                if self._active_full_preview == key:
+                    self._active_full_preview = None
+
+        def run():
+            try:
+                if queue_filename is not None and (generation is not self._p1_generation
+                        or not self._running or queue_filename in self._dismissed_files):
+                    return
+                if inline:
+                    generate()
+                else:
+                    with processing_work(independent_checkpoint, independent_interrupted):
+                        generate()
+            except ProcessingCancelled:
+                if inline:
+                    raise
+            except Exception as error:
+                print(f"[assets] Generation failed for {target.name}: {error}")
+            finally:
+                release()
+                if full_preview:
+                    self._drain_full_previews()
+
+        with self._asset_lock:
+            generation = self._p1_generation
+            manual = background and queue_filename is None and not self._running
+            if key in self._asset_generating:
+                # Run History can ask for the grid before the HUD scan supplies
+                # its samples. Upgrade the waiting callback in its original slot.
+                pending = self._pending_full_previews.get(key)
+                if replace_pending and self._running and pending and pending[0] is generation:
+                    self._pending_full_previews[key] = (generation, run)
+                return
+            executor = self._p2_executor
+            if manual:
+                # The library is still browsable with automatic capture stopped.
+                if self._library_asset_executor is None:
+                    self._library_asset_executor = ThreadPoolExecutor(
+                        max_workers=1, thread_name_prefix="library-preview", initializer=perf.eco_qos_init,
+                    )
+                executor = self._library_asset_executor
+            elif not inline and (not self._running or executor is None):
+                return
+            self._asset_generating.add(key)
+            if full_preview and not manual:
+                self._pending_full_previews[key] = (generation, run)
+        if full_preview and not manual:
+            self._drain_full_previews()
+        elif inline:
+            run()
+        else:
+            try:
+                executor.submit(run)
+            except RuntimeError:
+                # Stop can shut down the pool between inspection and submit.
+                release()
+
+    def _generate_recording_assets(self, filepath: str, background: bool = False):
+        """Generate missing full-run previews in the guarded media lane."""
+        from pathlib import Path
+
+        source = Path(filepath).absolute()
+        from .review_samples import current_review_samples
+        prepared = current_review_samples()
+        if prepared and not prepared.ready:
+            prepared = None
+
+        def generate():
+            checkpoint()
+            if not source.is_file():
+                return
+            from .highlight_media import run_media, write_media
+            thumb = source.with_name(source.stem + "_thumb.jpg")
+            sprite = source.with_name(source.stem + "_sprite.jpg")
+            need_thumb = not thumb.is_file() or thumb.stat().st_size <= 5000
+            need_sprite = not (sprite.is_file() and sprite.stat().st_size > 5000 and sprite.with_suffix(".json").is_file())
+            if need_thumb:
+                endgame = source.parent / "screenshots" / "endgame.jpg"
+                if endgame.is_file() and endgame.stat().st_size > 5000:
+                    self._copy_endgame_thumbnail(endgame, thumb)
+                    need_thumb = False
+            if not (need_thumb or need_sprite):
+                return
+
+            probe = run_media(
                 ['ffprobe', '-v', 'quiet', '-show_entries',
-                 'format=duration', '-of', 'csv=p=0', filepath],
-                capture_output=True, text=True, timeout=10
+                 'format=duration', '-of', 'csv=p=0', str(source)],
+                text=True, timeout=10,
             )
             duration = float(probe.stdout.strip()) if probe.stdout.strip() else 300
-
-            keep_thumb = filepath.replace(".mp4", "_thumb.jpg")
-            if not (os.path.exists(keep_thumb) and os.path.getsize(keep_thumb) > 5000):
-                endgame_jpg = os.path.join(run_dir, "screenshots", "endgame.jpg")
-                if os.path.exists(endgame_jpg):
-                    shutil.copy2(endgame_jpg, keep_thumb)
-                else:
-                    mid = duration * 0.5
-                    subprocess.run(
-                        ['ffmpeg', '-y', '-hide_banner', '-loglevel', 'error',
-                         '-ss', str(mid), '-i', filepath,
-                         '-vframes', '1', '-vf', 'scale=384:-1',
-                         '-q:v', '5', keep_thumb],
-                        capture_output=True, timeout=30,
-                    )
-
-            sprite_path = filepath.replace(".mp4", "_sprite.jpg")
-            sprite_meta_path = filepath.replace(".mp4", "_sprite.json")
-            if not (os.path.exists(sprite_path) and os.path.getsize(sprite_path) > 5000 and os.path.exists(sprite_meta_path)):
+            if need_thumb:
+                write_media(
+                    ['ffmpeg', '-y', '-hide_banner', '-loglevel', 'error',
+                     '-threads', '1', '-filter_threads', '1', '-ss', str(duration * 0.5),
+                     '-i', str(source), '-frames:v', '1', '-vf', 'scale=384:-1', '-q:v', '5', '-threads', '1'],
+                    thumb, timeout=30,
+                )
+            if need_sprite:
                 from .video_processor import _generate_sprite_sheet
-                _generate_sprite_sheet(filepath, duration)
-        except Exception as e:
-            print(f"[assets] Generation failed for {os.path.basename(filepath)}: {e}")
+                if prepared:
+                    _generate_sprite_sheet(str(source), duration, prepared=prepared)
+                else:
+                    _generate_sprite_sheet(str(source), duration)
 
-    def _auto_save_recording(self, filepath: str, run_id: int | None):
+        def generate_prepared():
+            try:
+                generate()
+            finally:
+                prepared.close()
+
+        self._run_asset_job(source, generate_prepared if prepared else generate, background=background,
+                            full_preview=True, replace_pending=prepared is not None)
+
+    def _auto_save_recording(self, filepath: str, run_id: int | None, review_path: str | None = None):
         """Finalize recording after Phase 2, generate missing assets, and clean markers."""
         filename = os.path.basename(filepath)
 
@@ -1582,11 +2190,11 @@ class AutoCapture:
             print(f"[auto-save] Recording not found: {filepath}")
             return
 
-        # Generate any missing assets now that we are in the heavy media lane.
-        self._generate_recording_assets(filepath)
+        # Optional library previews must not occupy this run's Phase 2 slot.
+        self._generate_recording_assets(review_path or filepath)
 
         # Clean up marker files
-        for ext in ('.p1done', '.encoded', '.endgame', '.session', '.events'):
+        for ext in ('.p1done', '.encoded', '.session'):
             marker = filepath + ext
             if os.path.exists(marker):
                 os.remove(marker)
@@ -1595,7 +2203,7 @@ class AutoCapture:
 
     def _resolve_filepath(self, filename: str) -> str:
         """Resolve a recording filename to its full path in clips."""
-        run_tag = filename.replace(".mp4", "")
+        run_tag = filename.replace(".stats.json", "").replace(".mp4", "")
         return os.path.join(self.clips_dir, run_tag, filename)
 
     def reset_processing_item(self, filename: str):
@@ -1616,6 +2224,14 @@ class AutoCapture:
     def retry_processing(self, filename: str):
         """Retry a failed processing item. Resumes from where it left off."""
         filepath = self._resolve_filepath(filename)
+        key = os.path.normcase(os.path.abspath(filepath))
+        with self._p2_active_lock:
+            if key in self._p1_processing or any(source == key for source, _ in self._p2_processing):
+                return False
+        if os.path.exists(filepath + ".reprocess"):
+            self._update_processing_item(filepath, "queued")
+            self._process_queue.put(filepath)
+            return True
         run_id = None
         has_p1 = os.path.exists(filepath + ".p1done")
 
@@ -1638,45 +2254,148 @@ class AutoCapture:
             return True
         return False
 
+    def queue_reprocess(self, capture_source: str, run_id: int):
+        """Persist an explicit stats re-read, including captures whose video was removed."""
+        if not self._running:
+            raise ValueError("Start detection before reprocessing saved evidence")
+        from pathlib import Path
+        source = Path(capture_source).resolve()
+        if not source.is_relative_to(Path(self.clips_dir).resolve()):
+            raise ValueError("Capture evidence is outside the active storage folder")
+        screenshots = source.parent / "screenshots"
+        if not screenshots.is_dir() or not any(path.suffix.lower() in (".jpg", ".png", ".webp") for path in screenshots.iterdir()):
+            raise ValueError("No saved screenshots are available for this run")
+        with self._processing_lock:
+            if any(item["file"] == source.name for item in self._processing_items):
+                raise ValueError("This capture is already queued for processing")
+        with self._p2_active_lock:
+            if os.path.normcase(str(source)) in self._p1_processing:
+                raise ValueError("The previous read is still finishing")
+            if any(reserved == os.path.normcase(str(source)) for reserved, _ in self._p2_processing):
+                raise ValueError("The previous highlight job is still finishing")
+        self._write_manifest(str(source) + ".reprocess", {"run_id": run_id})
+        # Explicitly requesting a new read supersedes an old dismissal.
+        Path(str(source) + ".dismissed").unlink(missing_ok=True)
+        self._dismissed_files.discard(source.name)
+        self._add_processing_item(str(source), 0, skip_thumbnail=True)
+        self._process_queue.put(str(source))
+        self._broadcast_status()
+
     # -- Processing (dispatcher + workers) -----------------------------
 
-    def _dispatcher_loop(self):
-        while self._running:
+    def _dispatcher_loop(self, p1_workers: int):
+        # Keep the backlog visible in the application queue. The executor's
+        # internal queue cannot react to a match starting or auto-P1 pausing.
+        active = set()
+        generation = self._p1_generation
+        while self._running and generation is self._p1_generation:
+            # Clear before inspecting either queue so concurrent submissions
+            # stay visible through their path/reservation or their wake signal.
+            self._process_queue.activity.clear()
+            if not any(not future.done() for future in active):
+                self._drain_full_previews()
+            if len(active) >= p1_workers:
+                _, active = wait(active, timeout=1, return_when=FIRST_COMPLETED)
+                self._drain_p2_waiting()
+                continue
+            if not self._auto_p1 or self._processing_gate_active("p1"):
+                self._drain_p2_waiting()
+                time.sleep(1)
+                continue
             try:
-                filepath = self._process_queue.get(timeout=1.0)
+                filepath = self._process_queue.get_nowait()
             except queue.Empty:
                 self._drain_p2_waiting()
+                self._process_queue.activity.wait(1.0)
                 continue
             filename = os.path.basename(filepath)
             # Skip dismissed items
             if filename in self._dismissed_files:
-                self._dismissed_files.discard(filename)
                 self._process_queue.task_done()
                 continue
-            # Hold if auto_p1 is disabled — put back and wait
-            if not self._auto_p1:
+            try:
+                active.add(self._p1_executor.submit(self._run_queued_phase1, filepath, generation))
+            except RuntimeError:
                 self._process_queue.put(filepath)
+                if self._running:
+                    raise
+            finally:
                 self._process_queue.task_done()
-                time.sleep(1.0)
-                continue
-            # Avoid starting analysis work while gameplay could be impacted.
-            if self._processing_gate_active("p1"):
-                self._process_queue.put(filepath)
-                self._process_queue.task_done()
-                time.sleep(2.0)
-                continue
-            self._p1_executor.submit(self._process_phase1, filepath)
-            self._process_queue.task_done()
         print("[dispatcher] Stopped.")
+
+    def _run_queued_phase1(self, filepath: str, generation=None):
+        # Capture can start while get() waits for a file or before the pool
+        # starts its worker. Check after both boundaries.
+        if generation is None:
+            generation = self._p1_generation
+        filename = os.path.basename(filepath)
+        if filename in self._dismissed_files:
+            return
+        if generation is not self._p1_generation or not self._running or not self._auto_p1 or self._processing_gate_active("p1"):
+            self._process_queue.put(filepath)
+            return
+        try:
+            with phase1_work(lambda: self._p1_checkpoint(filename, generation),
+                             lambda: self._should_interrupt_work(filename, generation, "p1")):
+                self._process_phase1(filepath)
+        except Phase1Cancelled as cancelled:
+            # A gameplay pause retains this worker. Shutdown unwinds it and
+            # leaves the capture available to this engine or recovery on disk.
+            if cancelled.retry_on_restart and filename not in self._dismissed_files:
+                self._update_processing_item(filepath, "queued", detail="Waiting for capture engine to restart")
+                self._process_queue.put(filepath)
 
     def _process_phase1(self, filepath: str):
         """Phase 1: stats extraction. Runs in P1 pool."""
-        from .video_processor import process_recording
+        key = os.path.normcase(os.path.abspath(filepath))
+        with self._p2_active_lock:
+            if os.path.basename(filepath) in self._dismissed_files or key in self._p1_processing:
+                return
+            self._p1_processing.add(key)
+        try:
+            return self._process_phase1_inner(filepath)
+        finally:
+            with self._p2_active_lock:
+                self._p1_processing.discard(key)
+                if not self._p1_processing and (self._process_queue.empty() or not self._auto_p1):
+                    self._release_ocr_model()
+            if self._p1_executor is not None and self._p1_executor is self._p2_executor:
+                self._drain_p2_waiting()
+
+    def _process_phase1_inner(self, filepath: str):
+        from .video_processor import process_recording, process_stats_capture, process_saved_evidence
 
         def on_phase(phase, detail=None):
             self._update_processing_item(filepath, phase, detail=detail)
 
         print(f"[p1] Processing: {filepath}")
+
+        reprocess_marker = filepath + ".reprocess"
+        if filepath.endswith(".stats.json") or os.path.exists(reprocess_marker):
+            try:
+                if os.path.exists(reprocess_marker):
+                    with open(reprocess_marker, encoding="utf-8") as stream:
+                        requested_run_id = int(json.load(stream)["run_id"])
+                    result = process_saved_evidence(filepath, requested_run_id, on_phase=on_phase)
+                    os.remove(reprocess_marker)
+                else:
+                    result = process_stats_capture(filepath, on_phase=on_phase)
+                if filepath.endswith(".stats.json"):
+                    with open(filepath, encoding="utf-8") as stream:
+                        metadata = json.load(stream)
+                    metadata["run_id"] = result["run_id"]
+                    self._write_manifest(filepath, metadata)
+                with self._processing_lock:
+                    self._last_process_result = result
+                self.remove_processing_item(os.path.basename(filepath))
+            except Exception as error:
+                if self._recording and self._processing_gate_active("p1"):
+                    self._update_processing_item(filepath, "queued", detail="Paused while recording is active")
+                    self._process_queue.put(filepath)
+                else:
+                    self._update_processing_item(filepath, "error", detail=str(error), p1_failed=True)
+            self._broadcast_status()
+            return
 
         # Check if Phase 1 was already completed in a previous session
         p1_marker = filepath + ".p1done"
@@ -1733,7 +2452,7 @@ class AutoCapture:
                     from .models import Run
                     db = SessionLocal()
                     run = db.query(Run).filter(Run.id == run_id).first()
-                    if run:
+                    if run and (not run.recording_path or not os.path.exists(run.recording_path)):
                         run.recording_path = filepath
                         db.commit()
                     db.close()
@@ -1765,60 +2484,159 @@ class AutoCapture:
             self._update_processing_item(filepath, "error")
             print(f"[p1] Error: {e}")
 
+    @staticmethod
+    def _completed_phase2(filepath: str, run) -> bool:
+        if run is None or not run.grade or not run.summary:
+            return False
+        marker = filepath + ".p2done"
+        try:
+            if not os.path.isfile(marker) or os.path.getsize(marker) > 8192:
+                return False
+            with open(marker, encoding="utf-8") as stream:
+                completed = json.load(stream)
+            if not isinstance(completed, dict):
+                return False
+            review = os.path.abspath(completed.get("recording_path") or filepath)
+            if (completed.get("run_id") != run.id or not os.path.isfile(review)
+                    or os.path.normcase(os.path.dirname(review)) != os.path.normcase(os.path.dirname(os.path.abspath(filepath)))):
+                return False
+            from .video_processor import _phase2_stats_fingerprint
+            return not completed.get("stats_fingerprint") or completed["stats_fingerprint"] == _phase2_stats_fingerprint(run)
+        except (OSError, ValueError, TypeError, KeyError):
+            return False
+
+    def _scorecards_first_locked(self) -> bool:
+        """Give a LOW-mode backlog of scorecards first use of the shared worker."""
+        return (self._p1_executor is not None and self._p1_executor is self._p2_executor
+                and (bool(self._p1_processing) or (self._auto_p1 and not self._process_queue.empty())))
+
     def _submit_phase2(self, filepath: str, run_id: int):
-        """Submit a Phase 2 job if a slot is available, otherwise hold in waiting list."""
-        # Hold at phase1_done if auto_p2 is disabled
-        if not self._auto_p2:
-            with self._p2_active_lock:
-                self._p2_held.append((filepath, run_id))
-            # Surface the held state in the UI so the user knows it's waiting.
-            self._update_processing_item(filepath, "phase1_done", run_id=run_id)
-            print(f"[p2] Auto P2 disabled — holding run #{run_id}")
-            return
-        # Hold while recording — P2 does ffmpeg clip extraction + sprite gen
-        # which contend with the game. _stop_recording() drains held items.
-        if self._recording:
-            with self._p2_active_lock:
-                self._p2_held.append((filepath, run_id))
-            self._update_processing_item(filepath, "phase1_done", run_id=run_id)
-            print(f"[p2] Recording in progress — holding run #{run_id}")
-            return
-        with self._p2_active_lock:
-            if self._processing_gate_active("p2"):
-                self._p2_waiting.append((filepath, run_id))
-                self._update_processing_item(filepath, "queued", run_id=run_id)
-                reason = "recording active" if self._recording else "Marathon running"
-                print(f"[p2] {reason} - holding Phase 2 for run #{run_id}")
+        """Queue a canonical capture once across running, waiting and held work."""
+        generation = self._p1_generation
+        filepath = os.path.abspath(filepath)
+        key = (os.path.normcase(filepath), run_id)
+        from .database import SessionLocal
+        from .models import Run
+        with SessionLocal() as db:
+            completed_run = db.get(Run, run_id)
+            if self._completed_phase2(filepath, completed_run):
+                self.remove_processing_item(os.path.basename(filepath))
                 return
-            if self._p2_active < self._p2_max_workers:
-                self._p2_active += 1
-                self._update_processing_item(filepath, "analyzing_gameplay", run_id=run_id)
-                self._p2_executor.submit(self._process_phase2, filepath, run_id)
-                print(f"[p2] Submitted Phase 2 for run #{run_id} ({self._p2_active}/{self._p2_max_workers} active)")
-            else:
+        from .recording_media import sidecar_audio_path
+        waiting_audio = os.path.exists(sidecar_audio_path(filepath) + ".recording")
+        submit = False
+        with self._p2_active_lock:
+            if os.path.basename(filepath) in self._dismissed_files:
+                return
+            if not hasattr(self, "_p2_processing"):
+                self._p2_processing = set()
+                self._p2_retry_after = {}
+            if any(source == key[0] or identifier == run_id for source, identifier in self._p2_processing):
+                return
+            queued = self._p2_waiting + self._p2_held
+            if any(os.path.normcase(os.path.abspath(source)) == key[0] or identifier == run_id
+                   for source, identifier in queued):
+                return
+            if not self._auto_p2 or self._recording:
+                self._p2_held.append((filepath, run_id))
+                status = "phase1_done"
+            elif (waiting_audio or self._processing_gate_active("p2") or
+                  self._p2_active >= self._p2_max_workers or self._scorecards_first_locked()):
                 self._p2_waiting.append((filepath, run_id))
-                self._update_processing_item(filepath, "queued", run_id=run_id)
-                print(f"[p2] P2 full ({self._p2_active}/{self._p2_max_workers}), run #{run_id} waiting ({len(self._p2_waiting)} in queue)")
+                if waiting_audio:
+                    self._p2_retry_after[key] = time.monotonic() + 1.0
+                status = "phase1_done" if waiting_audio else "queued"
+            else:
+                self._p2_active += 1
+                self._p2_processing.add(key)
+                status = "analyzing_gameplay"
+                submit = True
+        self._update_processing_item(filepath, status, run_id=run_id,
+                                     detail="Waiting for game audio to finish saving" if waiting_audio else None)
+        if submit:
+            try:
+                self._p2_executor.submit(self._process_phase2, filepath, run_id, generation)
+            except Exception as error:
+                self._update_processing_item(filepath, "error", run_id=run_id, detail=str(error))
+                self._p2_finished(filepath, run_id)
 
     def _drain_p2_waiting(self):
         """Submit waiting Phase 2 jobs when the game-impact gate is clear."""
-        if self._processing_gate_active("p2") or not self._auto_p2:
+        generation = self._p1_generation
+        if not self._running or self._processing_gate_active("p2") or not self._auto_p2 or not self._p2_executor:
             return
+        from .recording_media import sidecar_audio_path
+        ready = []
         with self._p2_active_lock:
-            while self._p2_waiting and self._p2_active < self._p2_max_workers:
-                filepath, run_id = self._p2_waiting.pop(0)
+            if self._scorecards_first_locked():
+                return
+            if not hasattr(self, "_p2_processing"):
+                self._p2_processing = set()
+                self._p2_retry_after = {}
+            remaining = []
+            seen_paths, seen_runs = set(), set()
+            now = time.monotonic()
+            for filepath, run_id in self._p2_waiting:
+                key = (os.path.normcase(os.path.abspath(filepath)), run_id)
+                if key[0] in seen_paths or run_id in seen_runs:
+                    continue
+                seen_paths.add(key[0])
+                seen_runs.add(run_id)
+                if any(source == key[0] or identifier == run_id for source, identifier in self._p2_processing):
+                    continue
+                if os.path.exists(sidecar_audio_path(filepath) + ".recording"):
+                    self._p2_retry_after[key] = now + 1.0
+                if (self._p2_retry_after.get(key, 0) > now or
+                        self._p2_active >= self._p2_max_workers):
+                    remaining.append((filepath, run_id))
+                    continue
+                self._p2_retry_after.pop(key, None)
                 self._p2_active += 1
-                self._update_processing_item(filepath, "analyzing_gameplay", run_id=run_id)
-                self._p2_executor.submit(self._process_phase2, filepath, run_id)
-                print(f"[p2] Submitting waiting run #{run_id} ({self._p2_active}/{self._p2_max_workers} active)")
+                self._p2_processing.add(key)
+                ready.append((filepath, run_id))
+            self._p2_waiting = remaining
+        for filepath, run_id in ready:
+            self._update_processing_item(filepath, "analyzing_gameplay", run_id=run_id)
+            try:
+                self._p2_executor.submit(self._process_phase2, filepath, run_id, generation)
+            except Exception as error:
+                self._update_processing_item(filepath, "error", run_id=run_id, detail=str(error))
+                self._p2_finished(filepath, run_id)
 
-    def _p2_finished(self):
+    def _p2_finished(self, filepath: str, run_id: int, retry_delay=None):
         """Called when a P2 job completes. Drains waiting list if slots available."""
+        key = (os.path.normcase(os.path.abspath(filepath)), run_id)
         with self._p2_active_lock:
             self._p2_active = max(0, self._p2_active - 1)
-        self._drain_p2_waiting()
+            self._p2_processing.discard(key)
+            # Release the reservation and transfer it back to the queue atomically.
+            if retry_delay is not None and os.path.basename(filepath) not in self._dismissed_files:
+                self._p2_retry_after[key] = time.monotonic() + retry_delay
+                if (filepath, run_id) not in self._p2_waiting:
+                    self._p2_waiting.append((filepath, run_id))
+        if self._running:
+            self._drain_p2_waiting()
+            self._drain_full_previews()
 
-    def _process_phase2(self, filepath: str, run_id: int):
+    def _process_phase2(self, filepath: str, run_id: int, generation=None):
+        from .review_samples import collecting_review_samples
+        filename = os.path.basename(filepath)
+        retry_delay = None
+        if generation is None:
+            generation = self._p1_generation
+        try:
+            with collecting_review_samples(), processing_work(lambda: self._worker_checkpoint(filename, generation, "p2"),
+                                 lambda: self._should_interrupt_work(filename, generation, "p2")):
+                checkpoint()
+                retry_delay = self._run_phase2(filepath, run_id)
+        except ProcessingCancelled as stopped:
+            if stopped.retry_on_restart and filename not in self._dismissed_files:
+                retry_delay = 0
+                self._update_processing_item(filepath, "phase1_done", run_id=run_id)
+        finally:
+            self._p2_finished(filepath, run_id, retry_delay)
+
+    def _run_phase2(self, filepath: str, run_id: int):
         """Phase 2: video narrative + clip cutting. Runs in P2 pool.
 
         On success: auto-save → remove from queue (item vanishes).
@@ -1839,32 +2657,22 @@ class AutoCapture:
             p2_success = False
             if p2_result and p2_result.get("status") == "success":
                 p2_success = True
-            else:
-                # Double-check DB in case CLI succeeded but result parsing failed
-                try:
-                    from .database import SessionLocal
-                    from .models import Run
-                    db = SessionLocal()
-                    run = db.query(Run).filter(Run.id == run_id).first()
-                    p2_success = run is not None and run.summary is not None
-                    db.close()
-                except Exception:
-                    pass
 
             if p2_success:
                 print(f"[p2] Done: run #{run_id}, {len(p2_result.get('clips', []) if p2_result else [])} clips")
                 # Auto-save: move recording, generate assets, clean up markers
-                self._auto_save_recording(filepath, run_id)
+                self._auto_save_recording(filepath, run_id, review_path=p2_result.get("recording_path"))
                 # Remove from processing queue — item vanishes
                 self.remove_processing_item(os.path.basename(filepath))
+            elif p2_result and p2_result.get("status") in ("awaiting_audio", "stats_changed"):
+                self._update_processing_item(filepath, "phase1_done", run_id=run_id,
+                                             detail=p2_result.get("error") or "Waiting for game audio to finish saving")
+                return 1
             elif self._recording:
-                # Aborted mid-upload to protect the match — re-hold; the held list
-                # is drained and re-submitted when recording stops. Re-runs
-                # regenerate the deterministically-named clips cleanly.
+                # An external analyzer can abort its upload when recording starts.
                 print(f"[p2] Aborted for match — re-holding run #{run_id}")
-                with self._p2_active_lock:
-                    self._p2_held.append((filepath, run_id))
                 self._update_processing_item(filepath, "phase1_done", run_id=run_id)
+                return 1
             else:
                 print(f"[p2] Failed: {p2_result}")
                 self._update_processing_item(filepath, "error", run_id=run_id, p2_failed=True)
@@ -1879,20 +2687,72 @@ class AutoCapture:
         except Exception as e:
             if self._recording:
                 print(f"[p2] Aborted for match — re-holding run #{run_id}")
-                with self._p2_active_lock:
-                    self._p2_held.append((filepath, run_id))
                 self._update_processing_item(filepath, "phase1_done", run_id=run_id)
+                return 1
             else:
                 self._update_processing_item(filepath, "error", run_id=run_id)
                 print(f"[p2] Error: {e}")
-        finally:
-            self._p2_finished()
 
     # -- Resume + helpers ----------------------------------------------
 
     def _resume_unprocessed(self):
         """Scan clips directory for unprocessed run recordings."""
         try:
+            from pathlib import Path
+            from .recording_media import reconcile_audio_marker, sidecar_audio_path
+
+            clips_root = Path(self.clips_dir).resolve()
+            audio_recoveries = {}
+            # A stopped engine retains its queue. Its dispatcher may already
+            # be draining it while this startup scan reads on-disk requests.
+            with self._p2_active_lock:
+                pending_sources = set(self._p1_processing)
+            with self._processing_lock:
+                row_status = {os.path.normcase(os.path.abspath(item["path"])): item["status"]
+                              for item in self._processing_items if item.get("path")}
+            pending_sources.update(source for source, status in row_status.items()
+                                   if status in ("queued", "extracting_frames", "analyzing_stats", "saving"))
+
+            def active_audio_paths():
+                audio = getattr(self, "_audio", None)
+                owner_lock = getattr(audio, "_lock", None)
+                if owner_lock is None:
+                    return None  # Current-process ownership cannot be attested.
+                try:
+                    with owner_lock:
+                        writer = getattr(audio, "_thread", None)
+                        if writer is not None and writer.is_alive():
+                            path = getattr(getattr(audio, "status", None), "path", None)
+                            return {os.fspath(path)} if isinstance(path, (str, os.PathLike)) else None
+                        return set()
+                except Exception:
+                    return None
+
+            def add_resumed_item(source, duration, skip_thumbnail=False):
+                key = os.path.normcase(os.path.abspath(source))
+                if row_status.get(key) in ("error", "phase1_failed"):
+                    self._update_processing_item(source, "queued", p1_failed=False)
+                else:
+                    self._add_processing_item(source, duration, skip_thumbnail=skip_thumbnail)
+                recovery = audio_recoveries.get(os.path.dirname(source))
+                if recovery:
+                    with self._processing_lock:
+                        for item in self._processing_items:
+                            if item["file"] == os.path.basename(source):
+                                item["audio_recovery"] = dict(recovery)
+                                item["capture_warning"] = recovery["warning"]
+                                item.setdefault("detail", recovery["warning"])
+                                break
+
+            def add_resumed_video(source):
+                if self._processing_gate_active():
+                    # Duration/thumbnail are optional queue metadata. The media
+                    # workers can read the recording when gameplay ends.
+                    add_resumed_item(source, None, skip_thumbnail=True)
+                else:
+                    from .video_processor import _get_video_duration
+                    add_resumed_item(source, _get_video_duration(source))
+
             # Scan clips/run_*/run_*.mp4 for recordings
             mp4_files = []
             for entry in os.listdir(self.clips_dir):
@@ -1900,6 +2760,95 @@ class AutoCapture:
                     continue
                 run_dir = os.path.join(self.clips_dir, entry)
                 if not os.path.isdir(run_dir):
+                    continue
+                owned_dir = Path(run_dir).resolve()
+                if owned_dir == clips_root or not owned_dir.is_relative_to(clips_root):
+                    continue
+                canonical = os.path.join(run_dir, entry + ".mp4")
+                audio = sidecar_audio_path(canonical)
+                evidence = canonical + ".audio-recovery.json"
+                if os.path.isfile(audio + ".recording"):
+                    # Reconcile before the stats/reprocess/completion branches:
+                    # a crashed writer can outlive its original MP4 or queue row.
+                    owned_paths = [canonical, audio, audio + ".recording", evidence, evidence + ".tmp"]
+                    for suffix in (".timing.json", ".recovery.json"):
+                        owned_paths.extend((audio + suffix, audio + suffix + ".tmp"))
+                    if all(Path(path).resolve().parent == owned_dir for path in owned_paths):
+                        recovery = reconcile_audio_marker(canonical, active_audio_paths=active_audio_paths())
+                        if recovery.get("status") != "absent":
+                            messages = {
+                                "active": "Audio writer is still active; waiting for it to finish saving",
+                                "unknown_owner": "Audio writer ownership could not be verified; original audio retained",
+                                "unavailable": "Audio recovery is unavailable; original audio retained",
+                                "recovered": "Game audio was recovered after an interrupted recording",
+                                "audio_off": "Capture ended before any audio samples were saved",
+                            }
+                            recovery = dict(recovery)
+                            recovery.update(schema_version=1, warning=recovery.get("warning") or
+                                            messages.get(recovery.get("status"), "Original audio retained"))
+                            audio_recoveries[run_dir] = recovery
+                            try:
+                                self._write_manifest(evidence, recovery)
+                            except OSError as error:
+                                print(f"[resume] Audio recovery warning could not be saved: {error}")
+                    else:
+                        audio_recoveries[run_dir] = {
+                            "status": "unavailable", "schema_version": 1,
+                            "warning": "Audio recovery paths leave their capture folder; original files retained",
+                        }
+                    if run_dir in audio_recoveries:
+                        print(f"[resume] {entry}: {audio_recoveries[run_dir]['warning']}")
+                elif (Path(evidence).resolve().parent == owned_dir and os.path.isfile(evidence)
+                      and os.path.getsize(evidence) <= 65536):
+                    try:
+                        with open(evidence, encoding="utf-8") as stream:
+                            previous_recovery = json.load(stream)
+                        if (isinstance(previous_recovery, dict) and
+                                previous_recovery.get("status") in ("recovered", "audio_off") and
+                                isinstance(previous_recovery.get("warning"), str)):
+                            audio_recoveries[run_dir] = previous_recovery
+                    except (OSError, ValueError):
+                        pass
+                pending_reprocess = [name for name in os.listdir(run_dir) if name.endswith(".reprocess")]
+                if pending_reprocess:
+                    for marker_name in pending_reprocess:
+                        source = os.path.join(run_dir, marker_name.removesuffix(".reprocess"))
+                        if os.path.normcase(os.path.abspath(source)) in pending_sources:
+                            continue
+                        add_resumed_item(source, 0, skip_thumbnail=True)
+                        self._process_queue.put(source)
+                        self.resumed_count += 1
+                    continue
+                stats_manifest = os.path.join(run_dir, entry + ".stats.json")
+                if os.path.exists(stats_manifest) and not os.path.exists(stats_manifest + ".dismissed"):
+                    if os.path.normcase(os.path.abspath(stats_manifest)) in pending_sources:
+                        continue
+                    try:
+                        with open(stats_manifest, encoding="utf-8") as stream:
+                            metadata = json.load(stream)
+                        changed = False
+                        recovery = audio_recoveries.get(run_dir)
+                        if recovery:
+                            metadata["audio_recovery"] = dict(recovery)
+                            previous = metadata.get("capture_warning")
+                            if isinstance(previous, str) and previous and recovery["warning"] not in previous:
+                                metadata["capture_warning"] = previous + "; " + recovery["warning"]
+                            elif not previous:
+                                metadata["capture_warning"] = recovery["warning"]
+                            changed = True
+                        if not metadata.get("run_id"):
+                            if metadata.get("state") == "capturing":
+                                metadata.update(state="complete", interrupted=True)
+                                changed = True
+                            if changed:
+                                self._write_manifest(stats_manifest, metadata)
+                            add_resumed_item(stats_manifest, metadata.get("duration_seconds", 0), skip_thumbnail=True)
+                            self._process_queue.put(stats_manifest)
+                            self.resumed_count += 1
+                        elif changed:
+                            self._write_manifest(stats_manifest, metadata)
+                    except (OSError, ValueError) as error:
+                        print(f"[resume] Screenshot capture could not be resumed: {error}")
                     continue
                 mp4 = os.path.join(run_dir, entry + ".mp4")
                 if os.path.exists(mp4):
@@ -1936,7 +2885,7 @@ class AutoCapture:
                     from .database import SessionLocal
                     from .models import Run
                     db = SessionLocal()
-                    existing_run = db.query(Run).filter(Run.recording_path == filepath).first()
+                    existing_run = db.query(Run).filter((Run.recording_path == filepath) | (Run.capture_source == filepath)).first()
                     if existing_run is None:
                         # Also check by date match (older runs may have a different recording_path)
                         run_tag = filename.replace(".mp4", "")  # run_YYYYMMDD_HHMMSS
@@ -1948,7 +2897,12 @@ class AutoCapture:
                         except Exception:
                             pass
                     db.close()
-                    if existing_run is not None and existing_run.summary is not None:
+                    if existing_run is not None and (
+                        self._completed_phase2(filepath, existing_run)
+                        # Legacy completed/manual reports predate the P2 marker
+                        # protocol and may retain a stale P1 marker after cleanup.
+                        or (existing_run.profile_version is None and bool(existing_run.summary))
+                    ):
                         continue  # Fully processed — skip
                 except Exception:
                     pass
@@ -1958,23 +2912,30 @@ class AutoCapture:
 
                 if os.path.exists(p1_marker):
                     try:
-                        run_id = int(open(p1_marker).read().strip())
+                        with open(p1_marker, encoding="utf-8-sig") as stream:
+                            run_id = int(stream.read().strip())
                     except Exception:
                         run_id = None
 
                     # Check DB: is this run fully processed (has summary)?
                     fully_done = False
+                    legacy_done = False
                     if run_id:
                         try:
                             from .database import SessionLocal
                             from .models import Run
                             db = SessionLocal()
                             run = db.query(Run).filter(Run.id == run_id).first()
-                            fully_done = run is not None and run.summary is not None
+                            legacy_done = (run is not None and run.profile_version is None and bool(run.summary))
+                            fully_done = not legacy_done and self._completed_phase2(filepath, run)
                             db.close()
                         except Exception:
                             pass
 
+                    if legacy_done:
+                        # An old marker can be the only surviving link to this
+                        # saved report. Retain its existing media linkage as-is.
+                        continue
                     if fully_done:
                         # Fully processed — just auto-save and we're done
                         print(f"[resume] Run #{run_id} fully processed — auto-saving")
@@ -1982,32 +2943,13 @@ class AutoCapture:
                         # Don't add to queue — it's done
                     else:
                         # Phase 1 done, phase 2 needed
-                        try:
-                            probe = subprocess.run(
-                                ['ffprobe', '-v', 'quiet', '-show_entries',
-                                 'format=duration', '-of', 'csv=p=0', filepath],
-                                capture_output=True, text=True, timeout=10,
-                            )
-                            duration = float(probe.stdout.strip()) if probe.stdout.strip() else 300
-                        except Exception:
-                            duration = 300
-                        self._add_processing_item(filepath, duration)
+                        add_resumed_video(filepath)
                         self._submit_phase2(filepath, run_id)
                         print(f"[resume] Run #{run_id} — resuming Phase 2")
                     resumed += 1
                     continue
 
-                try:
-                    probe = subprocess.run(
-                        ['ffprobe', '-v', 'quiet', '-show_entries',
-                         'format=duration', '-of', 'csv=p=0', filepath],
-                        capture_output=True, text=True, timeout=10,
-                    )
-                    duration = float(probe.stdout.strip()) if probe.stdout.strip() else 300
-                except Exception:
-                    duration = 300
-
-                self._add_processing_item(filepath, duration)
+                add_resumed_video(filepath)
                 self._process_queue.put(filepath)
                 resumed += 1
 

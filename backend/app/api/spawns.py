@@ -11,12 +11,14 @@ from sqlalchemy.orm import Session as DBSession
 from PIL import Image
 import io
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from sqlalchemy import func
 from sqlalchemy.orm import joinedload
 from ..database import get_db
 from ..models import SpawnPoint, Run
 from ..config import settings
+from ..run_evidence import apply_run_corrections
 from ..schemas import SpawnPointCreate, SpawnPointOut, ParsedSpawnScreenshot
 from .screenshot import _call_claude, _extract_json
 
@@ -105,10 +107,28 @@ async def parse_spawn_screenshot(file: UploadFile = File(...)):
     return ParsedSpawnScreenshot(**parsed)
 
 
+def link_run_to_spawn(run: Run, spawn: SpawnPoint) -> None:
+    corrections = {"spawn_point_id": spawn.id}
+    if not run.map_name:
+        corrections["map_name"] = spawn.map_name
+    run.spawn_point = spawn
+    apply_run_corrections(run, corrections)
+
+
 @router.post("/", response_model=SpawnPointOut, status_code=201)
 def create_spawn(data: SpawnPointCreate, db: DBSession = Depends(get_db)):
+    run = None
+    if data.run_id is not None:
+        run = db.get(Run, data.run_id)
+        if run is None:
+            raise HTTPException(status_code=422, detail="Run not found")
+        if run.map_name and run.map_name.casefold() != data.map_name.casefold():
+            raise HTTPException(status_code=422, detail="Run belongs to a different map")
     spawn = SpawnPoint(**data.model_dump(exclude_none=True))
     db.add(spawn)
+    if run is not None:
+        db.flush()
+        link_run_to_spawn(run, spawn)
     db.commit()
     invalidate_heatmap_cache()
     db.refresh(spawn)
@@ -118,8 +138,8 @@ def create_spawn(data: SpawnPointCreate, db: DBSession = Depends(get_db)):
 class CoordsUpdate(BaseModel):
     map_name: str
     spawn_location: str
-    x: float
-    y: float
+    x: float = Field(ge=0, le=100, allow_inf_nan=False)
+    y: float = Field(ge=0, le=100, allow_inf_nan=False)
 
 
 @router.put("/update-coords")
@@ -144,9 +164,9 @@ def update_spawn_coords(body: CoordsUpdate, db: DBSession = Depends(get_db)):
 
 
 class CoordsUpdateById(BaseModel):
-    id: int
-    x: float
-    y: float
+    id: int = Field(gt=0)
+    x: float = Field(ge=0, le=100, allow_inf_nan=False)
+    y: float = Field(ge=0, le=100, allow_inf_nan=False)
 
 
 @router.put("/update-coords-by-id")
@@ -190,6 +210,18 @@ def list_spawns(map_name: str = None, db: DBSession = Depends(get_db)):
     if map_name:
         q = q.filter(SpawnPoint.map_name == map_name)
     return q.order_by(SpawnPoint.created_at.desc()).all()
+
+
+@router.get("/staging-counts")
+def staging_counts(db: DBSession = Depends(get_db)) -> dict[str, int]:
+    """Count distinct uncharted locations per map for the sidebar badges."""
+    location = SpawnPoint.spawn_location
+    map_name = func.coalesce(func.nullif(SpawnPoint.map_name, ""), "Unknown")
+    counts = db.query(map_name, func.count(func.distinct(location))).filter(
+        # SQLite GLOB preserves the case-sensitive prefixes shown in the map view.
+        location.bool_op("GLOB")("VCTR//*") | location.bool_op("GLOB")("//VCTR.RDCT//*")
+    ).group_by(map_name)
+    return {name: count for name, count in counts}
 
 
 @router.get("/heatmap")
@@ -242,6 +274,9 @@ def spawn_heatmap(
                 "killed_by": [],
                 "last_played": None,
                 "loot_values": [],
+                "known_loot": 0,
+                "known_time": 0,
+                "outcomes": [],
             }
 
         entry = maps[map_key][loc_key]
@@ -252,6 +287,7 @@ def spawn_heatmap(
             if map_variant and (run.map_variant or "").lower() != map_variant.lower():
                 continue
             entry["count"] += 1
+            entry["outcomes"].append((run.date.isoformat() if run.date else "", run.id, run.survived))
             if run.survived is not None:
                 if run.survived:
                     entry["runs_survived"] += 1
@@ -261,7 +297,8 @@ def spawn_heatmap(
             duration = run.duration_seconds or 0
             entry["total_loot"] += loot
             entry["total_time"] += duration
-            entry["loot_values"].append(loot)
+            entry["known_loot"] += int(run.loot_value_total is not None)
+            entry["known_time"] += int(run.duration_seconds is not None)
             entry["pve_kills"] += run.combatant_eliminations or 0
             entry["runner_kills"] += run.runner_eliminations or 0
             entry["total_kills"] += (run.combatant_eliminations or 0) + (run.runner_eliminations or 0)
@@ -269,9 +306,9 @@ def spawn_heatmap(
             entry["total_revives"] += run.crew_revives or 0
 
             # Track best/worst loot
-            if entry["best_loot"] is None or loot > entry["best_loot"]:
+            if run.loot_value_total is not None and (entry["best_loot"] is None or loot > entry["best_loot"]):
                 entry["best_loot"] = loot
-            if entry["worst_loot"] is None or loot < entry["worst_loot"]:
+            if run.loot_value_total is not None and (entry["worst_loot"] is None or loot < entry["worst_loot"]):
                 entry["worst_loot"] = loot
 
             # Track longest/shortest run
@@ -305,8 +342,13 @@ def spawn_heatmap(
         for loc in loc_list:
             total = loc["runs_survived"] + loc["runs_died"]
             loc["survival_rate"] = round(loc["runs_survived"] / total * 100, 1) if total else None
-            loc["avg_loot"] = round(loc["total_loot"] / total, 0) if total else None
-            loc["avg_time"] = round(loc["total_time"] / total) if total else None
+            loc["avg_loot"] = round(loc["total_loot"] / loc["known_loot"], 0) if loc["known_loot"] else None
+            loc["avg_time"] = round(loc["total_time"] / loc["known_time"]) if loc["known_time"] else None
+            loc["current_streak"] = 0
+            for _, _, survived in sorted(loc.pop("outcomes"), reverse=True):
+                if survived is not True:
+                    break
+                loc["current_streak"] += 1
 
             # Most used weapon at this spawn
             weapons = loc.pop("weapons")

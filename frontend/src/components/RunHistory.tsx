@@ -1,12 +1,14 @@
-import { useEffect, useState, useCallback, useRef } from 'react'
+import { useEffect, useLayoutEffect, useState, useCallback, useRef, useSyncExternalStore } from 'react'
+import { flushSync } from 'react-dom'
 import { format } from 'date-fns'
-import axios from 'axios'
-import { getRuns, updateRun, createRunner, getRunners, getClips, getClipUrl, getRecordingAssets, apiBase, toggleFavorite, cutClip, deleteClip, deleteKeptRecording } from '../lib/api'
+import { getRuns, updateRun, getClips, getClipUrl, getRecordingAssets, getPendingRecordingCleanups, api, markRunViewed, toggleFavorite, cutClip, deleteClip, deleteKeptRecording } from '../lib/api'
+import { scheduledReleaseLabel, useShellCatalog } from '../lib/shellCatalog'
 import { useStore } from '../lib/store'
 import { formatTime } from '../lib/utils'
 import type { RecordingAssets } from '../lib/api'
-import type { Run, Clip } from '../lib/types'
+import type { Run, Clip, PaginatedRuns } from '../lib/types'
 import rankedIcon from '../assets/ranked.png'
+import RunEvidence from './RunEvidence'
 
 // Grade colors — rarity tier system matching NEURAL.LINK
 // S=gold, A=purple, B=blue, C=green, D/F=grey
@@ -18,8 +20,6 @@ const GRADE_COLORS: Record<string, { text: string; border: string; bg: string }>
   D: { text: '#888888', border: '#88888860', bg: '#88888815' },
   F: { text: '#888888', border: '#88888860', bg: '#88888815' },
 }
-
-const SHELLS = ['Triage', 'Assassin', 'Recon', 'Vandal', 'Destroyer', 'Thief', 'Sentinel', 'Rook']
 
 /* ── Hexagon Favorite Icon ── */
 function HexFavorite({ filled, onClick }: { filled: boolean; onClick: (e: React.MouseEvent) => void }) {
@@ -43,28 +43,28 @@ function HexFavorite({ filled, onClick }: { filled: boolean; onClick: (e: React.
 /* ── Shell Picker (inline edit) ── */
 function ShellPicker({ run, onUpdate }: { run: Run; onUpdate: () => void }) {
   const [editing, setEditing] = useState(false)
-  const handleSelect = async (name: string) => {
-    setEditing(false)
+  const [saving, setSaving] = useState(false)
+  const [saveError, setSaveError] = useState('')
+  const { profile, error, retry } = useShellCatalog(editing)
+  const handleSelect = async (name: string | null) => {
+    setSaving(true)
+    setSaveError('')
     try {
-      // Always fetch fresh runners — store may be empty if picked before initial load completes
-      const freshRunners = await getRunners()
-      useStore.getState().setRunners(freshRunners)
-      let runner = freshRunners.find(r => r.name.toLowerCase() === name.toLowerCase())
-      if (!runner) {
-        runner = await createRunner({ name })
-        useStore.getState().setRunners([...freshRunners, runner])
-      }
-      await updateRun(run.id, { runner_id: runner.id } as any)
+      await updateRun(run.id, { shell_name: name })
+      setEditing(false)
       onUpdate()
-    } catch (e) {
-      console.error('Failed to update shell:', e)
+      void useStore.getState().refreshData()
+    } catch {
+      setSaveError('Could not save the shell. Try again.')
+    } finally {
+      setSaving(false)
     }
   }
 
   if (!editing) {
     return (
       <button
-        onClick={(e) => { e.stopPropagation(); setEditing(true) }}
+        onClick={(e) => { e.stopPropagation(); setSaveError(''); setEditing(true) }}
         className="text-[9px] font-mono text-m-text-muted/40 hover:text-m-green transition-colors ml-3 tracking-wider"
         title="Change shell"
       >
@@ -75,20 +75,41 @@ function ShellPicker({ run, onUpdate }: { run: Run; onUpdate: () => void }) {
 
   return (
     <div className="flex gap-1 flex-wrap mt-1" onClick={e => e.stopPropagation()}>
-      {SHELLS.map(name => (
-        <button
+      {error && <button type="button" onClick={retry} className="text-xs text-m-cyan">Reload shell list</button>}
+      {!profile && !error && <span role="status" className="text-xs text-m-text-muted">Loading shells…</span>}
+      {profile && !profile.shells.length && <span className="text-xs text-m-text-muted">The active profile has no shells.</span>}
+      {profile?.shells.map(name => {
+        const release = scheduledReleaseLabel(profile.shell_release_dates?.[name])
+        const selected = run.shell_name?.toLowerCase() === name.toLowerCase()
+        return <button
           key={name}
-          onClick={(e) => { e.stopPropagation(); handleSelect(name) }}
+          type="button"
+          disabled={saving}
+          aria-pressed={selected}
+          onClick={() => void handleSelect(name)}
           className={`text-[9px] font-mono px-1.5 py-0.5 border transition-all ${
-            run.shell_name === name
+            selected
               ? 'border-m-green text-m-green bg-m-green-glow'
               : 'border-m-border text-m-text-muted hover:text-m-text hover:border-m-text'
           }`}
         >
-          {name.toUpperCase()}
+          {name.toUpperCase()}{release && ` · ${release}`}
         </button>
-      ))}
+      })}
       <button
+        type="button"
+        disabled={saving}
+        aria-pressed={run.shell_name == null}
+        onClick={() => void handleSelect(null)}
+        className="text-[9px] font-mono px-1.5 py-0.5 border border-m-border text-m-text-muted hover:text-m-text"
+      >
+        UNCONFIRMED
+      </button>
+      {saveError && <span role="alert" className="text-xs text-m-red">{saveError}</span>}
+      <button
+        type="button"
+        aria-label="Cancel shell change"
+        disabled={saving}
         onClick={(e) => { e.stopPropagation(); setEditing(false) }}
         className="text-[9px] font-mono px-1 text-m-text-muted hover:text-m-red"
       >
@@ -100,6 +121,27 @@ function ShellPicker({ run, onUpdate }: { run: Run; onUpdate: () => void }) {
 
 /* ── Clip Timeline — video player with seekbar + IN/OUT editor ── */
 
+let desktopRecording = false
+function watchMediaVisibility(onChange: () => void) {
+  document.addEventListener('visibilitychange', onChange)
+  const unsubscribeDesktop = window.runlog?.onMatchRecording?.(recording => {
+    desktopRecording = recording
+    onChange()
+  })
+  const unsubscribe = useStore.subscribe((state, previous) => {
+    if (!!state.captureStatus?.recording !== !!previous.captureStatus?.recording) onChange()
+  })
+  return () => {
+    unsubscribeDesktop?.()
+    unsubscribe()
+    document.removeEventListener('visibilitychange', onChange)
+  }
+}
+
+const ignoreMediaVisibility = () => () => {}
+const matchActive = () => desktopRecording || !!useStore.getState().captureStatus?.recording
+const playbackVisibility = () => document.hidden ? (matchActive() ? 'hidden-match' : 'hidden') : 'visible'
+
 function ClipTimeline({ src, clipPath, label: _label, onClose, onClipCreated, onPlayClip }: {
   src: string
   clipPath: string
@@ -109,6 +151,35 @@ function ClipTimeline({ src, clipPath, label: _label, onClose, onClipCreated, on
   onPlayClip?: (clipPath: string) => void
 }) {
   const videoRef = useRef<HTMLVideoElement>(null)
+  const visibility = useSyncExternalStore(watchMediaVisibility, playbackVisibility)
+  const resumeWhenShown = useRef(false)
+  useLayoutEffect(() => {
+    const video = videoRef.current
+    if (!video) return
+    if (visibility === 'hidden-match') {
+      const pauseForMatch = () => {
+        if (video.paused || video.ended) return
+        resumeWhenShown.current = true
+        video.pause()
+      }
+      pauseForMatch()
+      video.addEventListener('play', pauseForMatch)
+      return () => video.removeEventListener('play', pauseForMatch)
+    }
+    if (visibility === 'visible' && resumeWhenShown.current) {
+      resumeWhenShown.current = false
+      void video.play().catch(() => {})
+    }
+  }, [visibility])
+  useLayoutEffect(() => {
+    const video = videoRef.current
+    return () => {
+      if (!video) return
+      video.pause()
+      video.removeAttribute('src')
+      video.load()
+    }
+  }, [])
   const timelineRef = useRef<HTMLDivElement>(null)
   const nameInputRef = useRef<HTMLInputElement>(null)
   const [currentTime, setCurrentTime] = useState(0)
@@ -464,7 +535,7 @@ function ClipPill({ label, thumbnail, sprite, spriteCols, spriteRows, spriteFram
   spriteFrames: number | null
   isActive: boolean
   onPlay: (e: React.MouseEvent) => void
-  onDelete?: () => void
+  onDelete?: () => void | Promise<void>
 }) {
   const pillRef = useRef<HTMLDivElement>(null)
   const [scrubbing, setScrubbing] = useState(false)
@@ -610,7 +681,12 @@ function ClipPill({ label, thumbnail, sprite, spriteCols, spriteRows, spriteFram
           </span>
           <div className="flex gap-2">
             <button
-              onClick={(e) => { e.stopPropagation(); setDeleting(true); setConfirmDelete(false); onDelete?.() }}
+              onClick={async (e) => {
+                e.stopPropagation()
+                setDeleting(true)
+                setConfirmDelete(false)
+                try { await onDelete?.() } finally { setDeleting(false) }
+              }}
               className="label-tag px-3 py-1 border border-m-red/60 text-m-red hover:bg-m-red/20 transition-all text-[9px]"
             >
               CONFIRM
@@ -654,24 +730,47 @@ export function matchRunClips(run: Run, clips: Clip[]): Clip[] {
 }
 
 /* ── Main Component ── */
-export default function RunHistory() {
-  const { focusRunId, setFocusRunId } = useStore()
-  const [pageRuns, setPageRuns] = useState<Run[]>([])
-  const [totalCount, setTotalCount] = useState(0)
-  const [maps, setMaps] = useState<string[]>([])
-  const [clips, setClips] = useState<Clip[]>([])
-  const [outcomeFilter, setOutcomeFilter] = useState<'all' | 'survived' | 'died'>('all')
-  const [gradeFilter, setGradeFilter] = useState<string>('')
-  const [mapFilter, setMapFilter] = useState('')
-  const [mapVariantFilter, setMapVariantFilter] = useState<'Day' | 'Night' | ''>('')
-  const [rankedFilter, setRankedFilter] = useState(false)
-  const [favFilter, setFavFilter] = useState(false)
-  const [page, setPage] = useState(0)
-  const [expanded, setExpanded] = useState<Set<number>>(new Set())
-  const RUNS_PER_PAGE = 21
+const RUNS_PER_PAGE = 21
 
-  const fetchPage = useCallback(() => {
-    const params: Record<string, any> = {
+interface HistoryQuery {
+  page: number
+  outcomeFilter: 'all' | 'survived' | 'died'
+  gradeFilter: string
+  mapFilter: string
+  mapVariantFilter: 'Day' | 'Night' | ''
+  rankedFilter: boolean
+  favFilter: boolean
+}
+
+export default function RunHistory() {
+  const focusRunId = useStore(state => state.focusRunId)
+  const setFocusRunId = useStore(state => state.setFocusRunId)
+  const [query, setQuery] = useState<HistoryQuery>({
+    page: 0, outcomeFilter: 'all', gradeFilter: '', mapFilter: '',
+    mapVariantFilter: '', rankedFilter: false, favFilter: false,
+  })
+  const { page, outcomeFilter, gradeFilter, mapFilter, mapVariantFilter, rankedFilter, favFilter } = query
+  const [loaded, setLoaded] = useState<{ query: HistoryQuery; data: PaginatedRuns } | null>(null)
+  const [failedQuery, setFailedQuery] = useState<HistoryQuery | null>(null)
+  const [revision, setRevision] = useState(0)
+  const refreshRuns = useCallback(() => setRevision(value => value + 1), [])
+  const data = loaded?.query === query ? loaded.data : null
+  const pageRuns = data?.items ?? []
+  const totalCount = data?.total ?? 0
+  const maps = loaded?.data.maps ?? []
+  const [clips, setClips] = useState<Clip[]>([])
+  const [expanded, setExpanded] = useState<Set<number>>(new Set())
+  const lastRunId = useStore(state => state.captureStatus?.last_result?.run_id)
+  const doneCount = useStore(state => state.captureStatus?.processing_items?.filter(i => i.status === 'done').length ?? 0)
+
+  const changeFilters = (filters: Partial<Omit<HistoryQuery, 'page'>>) => {
+    setQuery(prev => ({ ...prev, ...filters, page: 0 }))
+  }
+
+  useEffect(() => {
+    let active = true
+    const { page, outcomeFilter, gradeFilter, mapFilter, mapVariantFilter, rankedFilter, favFilter } = query
+    const params: Record<string, string | number | boolean> = {
       limit: RUNS_PER_PAGE,
       offset: page * RUNS_PER_PAGE,
     }
@@ -683,50 +782,40 @@ export default function RunHistory() {
     if (rankedFilter) params.is_ranked = true
     if (favFilter) params.is_favorite = true
 
+    setFailedQuery(null)
     getRuns(params).then(result => {
-      setPageRuns(result.items)
-      setTotalCount(result.total)
-      setMaps(result.maps)
-    }).catch((e) => console.error('[RunHistory] fetch runs failed:', e))
-  }, [page, outcomeFilter, gradeFilter, mapFilter, mapVariantFilter, rankedFilter, favFilter])
-
-  const refreshRuns = useCallback(() => {
-    fetchPage()
-  }, [fetchPage])
-
-  // Load clips on mount
-  useEffect(() => { getClips().then(setClips).catch((e) => console.error('[RunHistory] fetch clips failed:', e)) }, [])
-
-  // Fetch page whenever page/filters change
-  useEffect(() => { fetchPage() }, [fetchPage])
+      if (!active) return
+      const lastPage = Math.max(0, Math.ceil(result.total / RUNS_PER_PAGE) - 1)
+      if (page > lastPage) {
+        setQuery(current => current === query ? { ...current, page: lastPage } : current)
+      } else {
+        setLoaded({ query, data: result })
+      }
+    }).catch(error => {
+      if (!active) return
+      console.error('[RunHistory] fetch runs failed:', error)
+      setFailedQuery(query)
+    })
+    return () => { active = false }
+  }, [query, revision, lastRunId, doneCount])
 
   // Handle focusRunId — new runs are always page 0
   useEffect(() => {
     if (focusRunId) {
-      setPage(0)
+      setQuery(current => current.page === 0 ? current : { ...current, page: 0 })
       setExpanded(new Set([focusRunId]))
       setFocusRunId(null)
     }
   }, [focusRunId])
 
-  // Auto-refresh on Phase 1 (new run_id) AND Phase 2 (done count changes)
-  const { captureStatus } = useStore()
-  const lastRunId = captureStatus?.last_result?.run_id
-  const doneCount = captureStatus?.processing_items?.filter(i => i.status === 'done').length ?? 0
   useEffect(() => {
-    if (lastRunId || doneCount) {
-      fetchPage()
-      getClips().then(setClips).catch((e) => console.error('[RunHistory] refresh clips failed:', e))
-    }
+    let active = true
+    getClips().then(result => { if (active) setClips(result) })
+      .catch(error => console.error('[RunHistory] fetch clips failed:', error))
+    return () => { active = false }
   }, [lastRunId, doneCount])
 
   const totalPages = Math.max(1, Math.ceil(totalCount / RUNS_PER_PAGE))
-
-  useEffect(() => { setPage(0) }, [outcomeFilter, gradeFilter, mapFilter, mapVariantFilter, rankedFilter, favFilter])
-
-  useEffect(() => {
-    if (mapFilter !== 'Dire Marsh') setMapVariantFilter('')
-  }, [mapFilter])
 
   function getRunClips(run: Run): Clip[] {
     return matchRunClips(run, clips)
@@ -735,30 +824,27 @@ export default function RunHistory() {
   const handleToggleFavorite = async (e: React.MouseEvent, runId: number) => {
     e.stopPropagation()
     try {
-      const result = await toggleFavorite(runId)
-      setPageRuns(prev => prev.map(r => r.id === runId ? { ...r, is_favorite: result.is_favorite } : r))
-      // If favorite filter is active, removing a favorite should refresh the page
-      if (favFilter) fetchPage()
+      await toggleFavorite(runId)
+      refreshRuns()
     } catch (err) {
       console.error('Failed to toggle favorite:', err)
     }
   }
 
   const toggleExpand = (runId: number) => {
+    const markViewed = !expanded.has(runId) && pageRuns.some(run => run.id === runId && !run.viewed)
     setExpanded(prev => {
       const next = new Set(prev)
       if (next.has(runId)) next.delete(runId)
-      else {
-        next.add(runId)
-        // Mark as viewed — update local state immediately + API
-        const run = pageRuns.find(r => r.id === runId)
-        if (run && !run.viewed) {
-          setPageRuns(p => p.map(r => r.id === runId ? { ...r, viewed: true } : r))
-          axios.post(`${apiBase}/api/runs/${runId}/viewed`).catch((e) => console.error('[RunHistory] mark run viewed failed:', e))
-        }
-      }
+      else next.add(runId)
       return next
     })
+    if (markViewed) {
+      markRunViewed(runId).then(() => {
+        refreshRuns()
+        void useStore.getState().refreshUnviewed()
+      }).catch(error => console.error('[RunHistory] mark run viewed failed:', error))
+    }
   }
 
   return (
@@ -777,7 +863,7 @@ export default function RunHistory() {
           {(['all', 'survived', 'died'] as const).map((f) => (
             <button
               key={f}
-              onClick={() => setOutcomeFilter(f)}
+              onClick={() => changeFilters({ outcomeFilter: f })}
               className={`px-3 py-2 text-xs tracking-widest uppercase transition-all ${
                 outcomeFilter === f
                   ? 'bg-[#c8ff00]/10 text-[#c8ff00] border-b-2 border-[#c8ff00]'
@@ -792,7 +878,7 @@ export default function RunHistory() {
         {/* Grade filter */}
         <div className="flex gap-[1px] bg-m-border">
           <button
-            onClick={() => setGradeFilter('')}
+            onClick={() => changeFilters({ gradeFilter: '' })}
             className={`px-2.5 py-2 text-xs tracking-widest uppercase transition-all ${
               !gradeFilter
                 ? 'bg-[#c8ff00]/10 text-[#c8ff00] border-b-2 border-[#c8ff00]'
@@ -806,7 +892,7 @@ export default function RunHistory() {
             return (
               <button
                 key={g}
-                onClick={() => setGradeFilter(gradeFilter === g ? '' : g)}
+                onClick={() => changeFilters({ gradeFilter: gradeFilter === g ? '' : g })}
                 className={`px-2.5 py-2 text-xs font-display font-black tracking-wider transition-all ${
                   gradeFilter === g
                     ? 'border-b-2'
@@ -828,7 +914,7 @@ export default function RunHistory() {
         {maps.length > 0 && (
           <select
             value={mapFilter}
-            onChange={(e) => setMapFilter(e.target.value)}
+            onChange={(e) => changeFilters({ mapFilter: e.target.value, mapVariantFilter: '' })}
             className="px-3 py-2 text-xs bg-m-black text-m-text border border-1 border-m-border focus:outline-none appearance-none"
             style={{ colorScheme: 'dark' }}
           >
@@ -842,7 +928,7 @@ export default function RunHistory() {
         {mapFilter === 'Dire Marsh' && (
           <select
             value={mapVariantFilter}
-            onChange={(e) => setMapVariantFilter(e.target.value as 'Day' | 'Night' | '')}
+            onChange={(e) => changeFilters({ mapVariantFilter: e.target.value as HistoryQuery['mapVariantFilter'] })}
             className="px-3 py-2 text-xs bg-m-black text-m-text border border-1 border-m-border focus:outline-none appearance-none"
             style={{ colorScheme: 'dark' }}
           >
@@ -854,7 +940,7 @@ export default function RunHistory() {
 
         {/* Ranked toggle */}
         <button
-          onClick={() => setRankedFilter(!rankedFilter)}
+          onClick={() => changeFilters({ rankedFilter: !rankedFilter })}
           className={`flex items-center justify-center px-2.5 h-[34px] transition-all border ${
             rankedFilter
               ? 'border-[#c8ff00]/40 bg-[#c8ff00]/10'
@@ -867,7 +953,7 @@ export default function RunHistory() {
 
         {/* Favorites toggle — icon only, Marathon green */}
         <button
-          onClick={() => setFavFilter(!favFilter)}
+          onClick={() => changeFilters({ favFilter: !favFilter })}
           className={`flex items-center justify-center px-2.5 h-[34px] transition-all border ${
             favFilter
               ? 'border-[#c8ff00]/40 text-[#c8ff00] bg-[#c8ff00]/10'
@@ -885,7 +971,7 @@ export default function RunHistory() {
         </button>
 
         <span className="label-tag text-m-text-muted ml-auto">
-          {totalCount} TRANSMISSION{totalCount !== 1 ? 'S' : ''}
+          {data && `${totalCount} TRANSMISSION${totalCount !== 1 ? 'S' : ''}`}
         </span>
       </div>
 
@@ -905,7 +991,14 @@ export default function RunHistory() {
       </div>
 
       {/* Run List */}
-      {totalCount === 0 ? (
+      {failedQuery === query && (
+        <div role="alert" className="border border-m-border bg-m-card p-4 text-sm text-m-text">
+          Could not load the run log. <button onClick={refreshRuns} className="text-m-cyan underline">Retry</button>
+        </div>
+      )}
+      {!data ? (
+        failedQuery !== query && <p role="status" className="label-tag text-m-text-muted">Loading runs…</p>
+      ) : totalCount === 0 ? (
         <div className="border border-1 border-m-border bg-m-card p-10 text-center">
           <p className="text-m-text-muted text-sm">
             {favFilter ? 'NO FAVORITED RUNS' : (outcomeFilter !== 'all' || gradeFilter || mapFilter || rankedFilter) ? 'NO MATCHING RUNS' : 'NO RUNS LOGGED'}
@@ -927,7 +1020,7 @@ export default function RunHistory() {
               onToggleFavorite={(e) => handleToggleFavorite(e, run.id)}
               onUpdate={refreshRuns}
               clips={getRunClips(run)}
-              onClipsRefresh={() => { fetchPage(); getClips().then(setClips).catch((e) => console.error('[RunHistory] refresh clips failed:', e)) }}
+              onClipsRefresh={() => { refreshRuns(); getClips().then(setClips).catch((e) => console.error('[RunHistory] refresh clips failed:', e)) }}
             />
           ))}
         </div>
@@ -937,7 +1030,7 @@ export default function RunHistory() {
       {totalPages > 1 && (
         <div className="flex items-center justify-center gap-3 pt-2">
           <button
-            onClick={() => setPage(p => Math.max(0, p - 1))}
+            onClick={() => setQuery(current => ({ ...current, page: Math.max(0, current.page - 1) }))}
             disabled={page === 0}
             className="label-tag px-3 py-1.5 border border-m-border text-m-text-muted hover:text-m-text hover:border-m-green/40 disabled:opacity-30 disabled:cursor-not-allowed transition-all"
           >
@@ -947,7 +1040,7 @@ export default function RunHistory() {
             {page + 1} // {totalPages}
           </span>
           <button
-            onClick={() => setPage(p => Math.min(totalPages - 1, p + 1))}
+            onClick={() => setQuery(current => ({ ...current, page: Math.min(totalPages - 1, current.page + 1) }))}
             disabled={page === totalPages - 1}
             className="label-tag px-3 py-1.5 border border-m-border text-m-text-muted hover:text-m-text hover:border-m-green/40 disabled:opacity-30 disabled:cursor-not-allowed transition-all"
           >
@@ -970,8 +1063,16 @@ export function RunRow({ run, isExpanded, onToggle, onToggleFavorite, onUpdate, 
   onClipsRefresh?: () => void
 }) {
   const [highlightsOpen, setHighlightsOpen] = useState(false)
+  const watchingAssets = isExpanded && highlightsOpen
+  const deferAssets = useSyncExternalStore(
+    watchingAssets ? watchMediaVisibility : ignoreMediaVisibility,
+    () => watchingAssets && (document.hidden || matchActive()),
+  )
   const [debriefOpen, setDebriefOpen] = useState(false)
   const [playingClip, setPlayingClip] = useState<string | null>(null)
+  const [recordingCleanupPending, setRecordingCleanupPending] = useState(false)
+  const [recordingDeleteWarning, setRecordingDeleteWarning] = useState<string | null>(null)
+  const [deletingRecording, setDeletingRecording] = useState(false)
   const [folderSize, setFolderSize] = useState<number | null>(null)
   const [folderSizeTick, setFolderSizeTick] = useState(0)
   // Local clips override — when user creates/deletes clips, fetch fresh from API
@@ -981,6 +1082,7 @@ export function RunRow({ run, isExpanded, onToggle, onToggleFavorite, onUpdate, 
   const recordingRelPath = run.recording_path
     ? (run.recording_path.split(/[/\\]clips[/\\]/).pop() || '').replace(/\\/g, '/')
     : null
+  const runFolder = activeClips[0]?.run_folder || recordingRelPath?.split('/')[0] || null
 
   const refreshLocalClips = useCallback(() => {
     getClips().then(allClips => {
@@ -989,59 +1091,95 @@ export function RunRow({ run, isExpanded, onToggle, onToggleFavorite, onUpdate, 
     }).catch((e) => console.error('[RunHistory] refresh local clips failed:', e))
   }, [run])
 
-  const refreshFolderSize = useCallback(() => {
-    const folder = activeClips[0]?.run_folder
-      || (recordingRelPath ? recordingRelPath.split('/')[0] || null : null)
-    if (folder) {
-      axios.get(`${apiBase}/api/capture/folder-size/${folder}`)
-        .then(({ data }) => setFolderSize(data.size_mb))
-        .catch(() => setFolderSize(null))
+  useEffect(() => {
+    if (!isExpanded) return
+    let cancelled = false
+    getPendingRecordingCleanups().then(ids => {
+      if (cancelled) return
+      const pending = ids.includes(run.id)
+      setRecordingCleanupPending(pending)
+      if (pending) setRecordingDeleteWarning('Some recording files are still on disk. Close playback or make the files writable, then retry deletion.')
+      else setRecordingDeleteWarning(null)
+    }).catch(error => console.error('[RunHistory] Could not check pending recording cleanup:', error))
+    return () => { cancelled = true }
+  }, [isExpanded, run.id, run.recording_path])
+
+  async function handleDeleteRecording() {
+    if (deletingRecording) return
+    setDeletingRecording(true)
+    setRecordingDeleteWarning(null)
+    try {
+      // Commit the player unmount and release its Windows handle before the
+      // backend tries to stage/remove this recording family.
+      if (playingClip && (playingClip === recordingRelPath || recordingCleanupPending)) {
+        flushSync(() => setPlayingClip(null))
+      }
+      const result = await deleteKeptRecording(run.id)
+      const pending = result.status === 'cleanup_pending'
+      setRecordingCleanupPending(pending)
+      if (pending) setRecordingDeleteWarning(result.warning || 'Some recording files are still on disk. Close playback, then retry deletion.')
+      onUpdate()
+      refreshLocalClips()
+      setFolderSizeTick(t => t + 1)
+    } catch (error) {
+      const detail = (error as { response?: { data?: { detail?: unknown } } }).response?.data?.detail
+      setRecordingDeleteWarning(typeof detail === 'string' ? detail : 'Could not delete this recording. Close playback and try again.')
+    } finally {
+      setDeletingRecording(false)
     }
-  }, [activeClips, recordingRelPath])
+  }
 
   useEffect(() => {
-    if (!isExpanded || !recordingRelPath) {
+    if (!isExpanded || !highlightsOpen || !recordingRelPath) {
       setRecordingAssets(null)
       return
     }
+    if (deferAssets) return
 
-    let cancelled = false
+    const controller = new AbortController()
     let retryTimer: number | undefined
     let attempts = 0
 
+    const scheduleRetry = () => {
+      if (attempts < 24) {
+        retryTimer = window.setTimeout(loadAssets, Math.min(5000 * attempts, 30000))
+      }
+    }
     const loadAssets = () => {
       attempts += 1
-      getRecordingAssets(recordingRelPath)
+      getRecordingAssets(recordingRelPath, controller.signal)
         .then((assets) => {
-          if (cancelled) return
+          if (controller.signal.aborted) return
           setRecordingAssets(assets)
 
           const spriteReady = !!assets.sprite && !!assets.sprite_cols && !!assets.sprite_rows && !!assets.sprite_frames
-          if (!spriteReady && attempts < 120) {
-            retryTimer = window.setTimeout(loadAssets, 5000)
-          }
+          if (!spriteReady) scheduleRetry()
         })
-        .catch(() => {
-          if (cancelled) return
+        .catch(error => {
+          if (controller.signal.aborted) return
           setRecordingAssets(null)
-          if (attempts < 120) {
-            retryTimer = window.setTimeout(loadAssets, 5000)
-          }
+          const status: number | undefined = error.response?.status
+          if (!status || status >= 500 || status === 408 || status === 429) scheduleRetry()
         })
     }
 
     loadAssets()
 
     return () => {
-      cancelled = true
+      controller.abort()
       if (retryTimer) window.clearTimeout(retryTimer)
     }
-  }, [isExpanded, recordingRelPath, folderSizeTick])
+  }, [isExpanded, highlightsOpen, recordingRelPath, deferAssets])
 
-  // Refetch folder size on expand and after deletions
   useEffect(() => {
-    if (isExpanded) refreshFolderSize()
-  }, [isExpanded, folderSizeTick, refreshFolderSize])
+    setFolderSize(null)
+    if (!isExpanded || !runFolder) return
+    const controller = new AbortController()
+    api.get(`/capture/folder-size/${encodeURIComponent(runFolder)}`, { signal: controller.signal })
+      .then(({ data }) => { if (!controller.signal.aborted) setFolderSize(data.size_mb) })
+      .catch(() => { if (!controller.signal.aborted) setFolderSize(null) })
+    return () => controller.abort()
+  }, [isExpanded, runFolder, folderSizeTick])
 
   const gc = run.grade ? (GRADE_COLORS[run.grade] || GRADE_COLORS.D) : null
 
@@ -1076,7 +1214,8 @@ export function RunRow({ run, isExpanded, onToggle, onToggleFavorite, onUpdate, 
         )}
 
         {/* Status bar */}
-        <div className={`w-1.5 h-8 ${run.survived ? 'bg-m-green' : 'bg-m-red'}`} />
+        <div className={`w-1.5 h-8 ${run.survived === true ? 'bg-m-green' : run.survived === false ? 'bg-m-red' : 'bg-m-yellow'}`}
+          title={run.survived === true ? 'Extracted' : run.survived === false ? 'Eliminated' : 'Outcome unconfirmed'} />
 
         {/* Shell */}
         <span className="text-xs text-m-cyan tracking-wider uppercase truncate">
@@ -1089,6 +1228,7 @@ export function RunRow({ run, isExpanded, onToggle, onToggleFavorite, onUpdate, 
             <img src={rankedIcon} alt="Ranked" className="h-3 w-auto opacity-80" />
           )}
           {run.map_name ?? 'UNKNOWN'}
+          {run.needs_review && <span className="text-m-yellow text-[9px]" title="Detected values need review">REVIEW</span>}
           {run.map_variant && (
             <span className={run.map_variant === 'Night' ? 'text-m-cyan' : 'text-m-yellow'}>
               {' '}// {run.map_variant.toUpperCase()}
@@ -1100,21 +1240,21 @@ export function RunRow({ run, isExpanded, onToggle, onToggleFavorite, onUpdate, 
         </span>
 
         <span className={`text-xs font-mono text-right ${run.combatant_eliminations ? 'text-white' : 'text-m-text-muted'}`}>
-          {run.combatant_eliminations || 0}<span className="text-m-text-muted text-2xs"> PVE</span>
+          {run.combatant_eliminations ?? '—'}<span className="text-m-text-muted text-2xs"> PVE</span>
         </span>
         <span className={`text-xs font-mono text-right ${run.runner_eliminations ? 'text-m-cyan' : 'text-m-text-muted'}`}>
-          {run.runner_eliminations || 0}<span className="text-m-text-muted text-2xs"> RNR</span>
+          {run.runner_eliminations ?? '—'}<span className="text-m-text-muted text-2xs"> RNR</span>
         </span>
         <span className={`text-xs font-mono text-right ${run.deaths ? 'text-m-red' : 'text-m-text-muted'}`}>
-          {run.deaths}<span className="text-m-text-muted text-2xs"> DTH</span>
+          {run.deaths ?? '—'}<span className="text-m-text-muted text-2xs"> DTH</span>
         </span>
         <span className={`text-xs font-mono text-right ${run.crew_revives ? 'text-m-green' : 'text-m-text-muted'}`}>
-          {run.crew_revives || 0}<span className="text-m-text-muted text-2xs"> RVV</span>
+          {run.crew_revives ?? '—'}<span className="text-m-text-muted text-2xs"> RVV</span>
         </span>
         <span className={`text-xs font-mono text-right ${
-          run.loot_value_total >= 0 ? 'text-m-yellow' : 'text-m-red'
+          run.loot_value_total == null ? 'text-m-text-muted' : run.loot_value_total >= 0 ? 'text-m-yellow' : 'text-m-red'
         }`}>
-          ${run.loot_value_total.toLocaleString()}
+          {run.loot_value_total == null ? '—' : `$${run.loot_value_total.toLocaleString()}`}
         </span>
         <span className="text-xs font-mono text-m-text-muted text-right">
           {run.duration_seconds ? formatTime(run.duration_seconds) : '—'}
@@ -1163,7 +1303,7 @@ export function RunRow({ run, isExpanded, onToggle, onToggleFavorite, onUpdate, 
             {/* INVENTORY — survived: start → end (+delta), eliminated: just lost value */}
             <div className="flex items-center gap-2">
               <span className="text-[9px] font-mono text-m-text-muted tracking-wider w-20">INVENTORY</span>
-              {run.starting_loadout_value != null ? (() => {
+              {run.starting_loadout_value != null && run.loot_value_total != null ? (() => {
                 const delta = run.loot_value_total - run.starting_loadout_value
                 return (
                   <span className="text-[10px] font-mono">
@@ -1180,19 +1320,19 @@ export function RunRow({ run, isExpanded, onToggle, onToggleFavorite, onUpdate, 
                   </span>
                 )
               })() : (
-                <span className={`text-[10px] font-mono ${run.loot_value_total >= 0 ? 'text-m-yellow' : 'text-m-red'}`}>
-                  ${run.loot_value_total.toLocaleString()}
+                <span className={`text-[10px] font-mono ${run.loot_value_total == null ? 'text-m-text-muted' : run.loot_value_total >= 0 ? 'text-m-yellow' : 'text-m-red'}`}>
+                  {run.loot_value_total == null ? 'Unconfirmed' : `$${run.loot_value_total.toLocaleString()}`}
                 </span>
               )}
             </div>
 
             {/* KILLED BY or EXTRACTED//CLEAN */}
             <div className="flex items-center gap-2 flex-wrap">
-              {run.survived ? (
+              {run.survived === true ? (
                 <>
                   <span className="text-[9px] font-mono text-m-green tracking-wider">EXTRACTED//CLEAN</span>
                 </>
-              ) : (
+              ) : run.survived === false ? (
                 <>
                   <span className="text-[9px] font-mono text-m-text-muted tracking-wider w-20">KILLED BY</span>
                   {run.damage_contributors && run.damage_contributors.length > 0 ? (
@@ -1212,9 +1352,20 @@ export function RunRow({ run, isExpanded, onToggle, onToggleFavorite, onUpdate, 
                     </span>
                   )}
                 </>
-              )}
+              ) : <span className="text-[10px] font-mono text-m-yellow">OUTCOME UNCONFIRMED</span>}
             </div>
           </div>
+
+          <RunEvidence run={run} onUpdate={onUpdate} />
+          {(recordingCleanupPending || recordingDeleteWarning) && (
+            <div role="status" className="border border-m-yellow/30 bg-m-yellow/5 px-3 py-2 space-y-2">
+              <p className="text-[10px] font-mono text-m-yellow">{recordingDeleteWarning || 'Recording cleanup is still pending.'}</p>
+              <button type="button" disabled={deletingRecording} onClick={event => { event.stopPropagation(); void handleDeleteRecording() }}
+                className="label-tag text-m-yellow disabled:opacity-40">
+                {deletingRecording ? 'RETRYING CLEANUP…' : recordingCleanupPending ? 'RETRY RECORDING CLEANUP' : 'TRY DELETION AGAIN'}
+              </button>
+            </div>
+          )}
 
           {/* ▷ HIGHLIGHTS */}
           <div className="border-t border-m-border pt-3">
@@ -1230,18 +1381,11 @@ export function RunRow({ run, isExpanded, onToggle, onToggleFavorite, onUpdate, 
                   return <span className="text-m-cyan text-[9px]">{total} CLIP{total !== 1 ? 'S' : ''}</span>
                 })()}
               </button>
-              {(() => {
-                // Prefer an existing clip's run_folder; fall back to deriving it
-                // from run.recording_path so the button appears as soon as the
-                // full run is saved (before any Phase 2 clips exist).
-                const folder = activeClips[0]?.run_folder
-                  || (recordingRelPath ? recordingRelPath.split('/')[0] || null : null)
-                if (!folder) return null
-                return (
+              {runFolder && (
                   <button
                     onClick={(e) => {
                       e.stopPropagation()
-                      axios.post(`${apiBase}/api/capture/open-folder`, { folder })
+                      api.post(`/capture/open-folder`, { folder: runFolder })
                     }}
                     className="label-tag px-2 py-0.5 border border-m-border text-m-text-muted hover:text-m-green hover:border-m-green/40 transition-all flex items-center gap-1.5"
                     title="Open clips folder"
@@ -1254,8 +1398,7 @@ export function RunRow({ run, isExpanded, onToggle, onToggleFavorite, onUpdate, 
                       <span className="text-m-text-muted/40">{folderSize >= 1000 ? `${(folderSize / 1000).toFixed(1)}GB` : `${folderSize}MB`}</span>
                     )}
                   </button>
-                )
-              })()}
+              )}
             </div>
             {highlightsOpen && (
               <div className="mt-3">
@@ -1277,15 +1420,7 @@ export function RunRow({ run, isExpanded, onToggle, onToggleFavorite, onUpdate, 
                             spriteFrames={recordingAssets?.sprite_frames ?? null}
                             isActive={playingClip === recordingRelPath}
                             onPlay={(e) => { e.stopPropagation(); setPlayingClip(recordingRelPath) }}
-                            onDelete={async () => {
-                              try {
-                                await deleteKeptRecording(run.id)
-                                if (playingClip === recordingRelPath) setPlayingClip(null)
-                                onUpdate()
-                                refreshLocalClips()
-                                setFolderSizeTick(t => t + 1)
-                              } catch (e) { console.error('Failed to delete recording:', e) }
-                            }}
+                            onDelete={handleDeleteRecording}
                           />
                         )
                       })()}
@@ -1314,6 +1449,7 @@ export function RunRow({ run, isExpanded, onToggle, onToggleFavorite, onUpdate, 
                     {/* Inline video player with timeline + clip editor */}
                     {playingClip && (
                       <ClipTimeline
+                        key={playingClip}
                         src={getClipUrl(playingClip)}
                         clipPath={playingClip}
                         label={playingClip.split('/').pop()?.replace('.mp4', '').replace(/^clip_\d+_\d+_/, '').replace(/_\d+$/, '').replace(/_/g, ' ').toUpperCase() || 'PLAYING'}

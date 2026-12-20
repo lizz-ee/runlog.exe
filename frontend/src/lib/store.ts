@@ -17,6 +17,8 @@ export interface PendingCapture {
 }
 
 interface AppState {
+  resourceMode: 'balanced' | 'low'
+  setResourceMode: (mode: 'balanced' | 'low') => void
   view: View
   setView: (view: View) => void
 
@@ -67,10 +69,13 @@ interface AppState {
   uplinkMessages: { role: 'user' | 'assistant'; content: string }[]
   setUplinkMessages: (msgs: { role: 'user' | 'assistant'; content: string }[]) => void
   uplinkBriefing: string | null
-  setUplinkBriefing: (text: string | null) => void
+  uplinkBriefingRevision: string | null
+  setUplinkBriefing: (text: string | null, revision?: string) => void
 }
 
 export const useStore = create<AppState>((set) => ({
+  resourceMode: 'balanced',
+  setResourceMode: (resourceMode) => set({ resourceMode }),
   view: 'dashboard',
   setView: (view) => set({ view }),
 
@@ -135,5 +140,6 @@ export const useStore = create<AppState>((set) => ({
   uplinkMessages: [],
   setUplinkMessages: (uplinkMessages) => set({ uplinkMessages }),
   uplinkBriefing: null,
-  setUplinkBriefing: (uplinkBriefing) => set({ uplinkBriefing }),
+  uplinkBriefingRevision: null,
+  setUplinkBriefing: (uplinkBriefing, revision) => set({ uplinkBriefing, uplinkBriefingRevision: revision ?? null }),
 }))

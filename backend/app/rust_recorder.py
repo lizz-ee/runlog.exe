@@ -19,6 +19,7 @@ Python handles:
 import base64
 import ctypes
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -41,6 +42,11 @@ def _find_recorder_exe() -> str | None:
         if os.path.exists(path):
             return os.path.abspath(path)
     return None
+
+
+# Some Media Foundation drivers retain ~30 Windows handles per finalized file.
+# Allow normal warm-up/teardown variation before recycling an idle helper.
+_IDLE_HANDLE_GROWTH_LIMIT = 256
 
 
 class RustRecorder:
@@ -79,19 +85,41 @@ class RustRecorder:
         self.recording_submitted_fps_recent: float = 0.0
         self.recording_last_progress_at: float = 0.0
         self.recording_last_stop: dict | None = None
+        self.recording_started_at: float = 0.0
+        self.recording_geometry: dict = {}
+        self.geometry: dict = {}
+        self.recording_interrupted_reason: str | None = None
+        self.recording_interrupted_recoverable: bool = False
         self.last_error: str | None = None
+        self.wgc_delivery_cap_fps: int | None = None
+        self.wgc_delivery_mode: str | None = None
+        # Receipt clocks measure IPC liveness, independently of native capture clocks.
+        self.ready_received_at: float | None = None
+        self.last_payload_received_at: float | None = None
+        self._last_frame_captured_at: float | None = None
+        self._last_regions_captured_at: float | None = None
+        self._geometry_captured_at_floor: float | None = None
 
         # Latest full preview frame (JPEG bytes)
         self._latest_frame: bytes | None = None
         self._frame_seq: int = 0
+        self._native_frame: bytes | None = None
+        self._native_frame_seq = 0
         # Latest OCR region crops ({'lobby'|'deploy'|'endgame': jpeg_bytes})
         self._latest_regions: dict[str, bytes] | None = None
         self._regions_seq: int = 0
+        self.regions_captured_at: float = 0.0
+        self.frame_captured_at: float = 0.0
+        self.native_frame_captured_at: float = 0.0
+        self.frame_geometry: dict = {}
+        self.regions_geometry: dict = {}
         self._frame_lock = threading.Lock()
         self._frame_event = threading.Event()
         self._regions_event = threading.Event()
         self._command_lock = threading.Lock()
         self._recording_op_lock = threading.RLock()
+        self._screenshot_lock = threading.Lock()
+        self._pending_screenshot: str | None = None
         self._recording_transition = threading.Event()
         self._last_progress_sample: tuple[float, int, int] | None = None
 
@@ -105,6 +133,8 @@ class RustRecorder:
         # while a recording is in progress. The capture engine drains this
         # after the recording finishes and bounces the recorder process.
         self.fps_restart_pending: bool = False
+        self.resource_restart_pending = False
+        self._first_finalized_handle_count: int | None = None
 
     @property
     def available(self) -> bool:
@@ -240,6 +270,13 @@ class RustRecorder:
         """Start the Rust recorder process."""
         if self.is_running:
             return True
+        self.wgc_delivery_cap_fps = self.wgc_delivery_mode = None
+        with self._frame_lock:
+            self.ready_received_at = None
+            self.last_payload_received_at = None
+            self._last_frame_captured_at = None
+            self._last_regions_captured_at = None
+            self._geometry_captured_at_floor = None
 
         exe = _find_recorder_exe()
         if not exe:
@@ -253,14 +290,17 @@ class RustRecorder:
             # WGC delivers frames at the game's render rate (e.g. 90 fps),
             # wasting GPU cycles on captures we'd just throw away.
             env = os.environ.copy()
+            from .game_profiles import get_game_profile
+            env["RUNLOG_GAME_PROFILE"] = json.dumps(get_game_profile())
             try:
                 from .api.settings_api import get_config_value
                 fps = get_config_value("fps") or 60
-                # On NVIDIA the WGC process is detection-only while FFmpeg owns
-                # recording. Thirty WGC callbacks/sec is ample for OCR and
-                # avoids duplicating the fast path's 60-FPS capture workload.
-                wgc_fps = min(int(fps), 30) if self._can_use_direct_nvenc() else int(fps)
+                # The recorder lowers WGC to the OCR cadence between native
+                # segments and while an external encoder owns the recording.
+                stats_only = get_config_value("capture_mode") == "stats"
+                wgc_fps = 5 if stats_only else int(fps)
                 env["RUNLOG_CAPTURE_FPS"] = str(wgc_fps)
+                env["RUNLOG_KILLFEED"] = "0" if stats_only or get_config_value("resource_mode") == "low" else "1"
             except Exception:
                 pass
 
@@ -271,8 +311,11 @@ class RustRecorder:
                 stderr=subprocess.PIPE,
                 text=False,  # binary mode for stdout (JSON lines)
                 env=env,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
             self._proc = proc
+            self._first_finalized_handle_count = None
+            self.resource_restart_pending = False
             self._running = True
             self.window_name = None
             self.width = 0
@@ -281,6 +324,20 @@ class RustRecorder:
             self.recording_path = None
             self.recording_state = "idle"
             self.recording_last_stop = None
+            self.recording_interrupted_reason = None
+            self.recording_interrupted_recoverable = False
+            self.recording_started_at = 0.0
+            self.recording_geometry = {}
+            self.geometry = {}
+            with self._frame_lock:
+                self._latest_frame = None
+                self._native_frame = None
+                self._latest_regions = None
+                self.regions_captured_at = 0.0
+                self.frame_captured_at = 0.0
+                self.native_frame_captured_at = 0.0
+                self.frame_geometry = {}
+                self.regions_geometry = {}
             self._reset_recording_metrics()
             self.last_error = None
 
@@ -316,6 +373,7 @@ class RustRecorder:
                 self._proc.kill()
         self._running = False
         self._proc = None
+        self.wgc_delivery_cap_fps = self.wgc_delivery_mode = None
         # The game-impact guard keys off window_name; a stopped recorder has no
         # window, so clear it (and dims) instead of leaving a stale value that
         # would keep heavy processing blocked after the game closed.
@@ -326,6 +384,16 @@ class RustRecorder:
         self.recording_path = None
         self.recording_state = "idle"
         self.recording_backend = "none"
+        self.recording_interrupted_reason = None
+        with self._frame_lock:
+            self.ready_received_at = None
+            self.last_payload_received_at = None
+            self._last_frame_captured_at = None
+            self._last_regions_captured_at = None
+            self._geometry_captured_at_floor = None
+            self.frame_captured_at = 0.0
+            self.regions_captured_at = 0.0
+            self.native_frame_captured_at = 0.0
         self._reset_recording_metrics()
         self._recording_transition.set()
         print("[recorder] Stopped")
@@ -344,7 +412,7 @@ class RustRecorder:
         preserved (e.g. 1080 → 1920x1080 from 4K input). None or 0 = native.
         """
         with self._recording_op_lock:
-            if not self.is_running or self.recording_state in ("starting", "recording", "stopping"):
+            if not self.is_running or self.recording_state in ("starting", "recording", "stopping", "interrupted"):
                 return False
 
             try:
@@ -355,8 +423,10 @@ class RustRecorder:
             except Exception:
                 hardware_acceleration = True
 
+            desktop_capture_allowed = os.environ.get("RUNLOG_ALLOW_DESKTOP_CAPTURE") == "1"
             if (
-                hardware_acceleration
+                desktop_capture_allowed
+                and hardware_acceleration
                 and self._can_use_direct_nvenc()
                 and self._direct_capture_is_safe()
             ):
@@ -374,7 +444,7 @@ class RustRecorder:
                 )
                 self._direct_nvenc_available = False
                 fps = min(int(fps), 30)
-            elif hardware_acceleration and self._can_use_direct_nvenc():
+            elif desktop_capture_allowed and hardware_acceleration and self._can_use_direct_nvenc():
                 print(
                     "[recorder] Marathon's display is covered by another app; "
                     "using the private WGC 30fps path for this run"
@@ -415,7 +485,7 @@ class RustRecorder:
                 return self._stop_direct_recording(timeout=max(timeout, 45.0))
             if not self.is_running:
                 return self.recording_last_stop
-            if not self.recording and self.recording_state not in ("starting", "stopping"):
+            if not self.recording and self.recording_state not in ("starting", "stopping", "interrupted"):
                 return self.recording_last_stop
 
             expected_path = self.recording_path
@@ -430,7 +500,28 @@ class RustRecorder:
             if result and expected_path and result.get("path") != expected_path:
                 self.last_error = "Recorder finalized a different recording than requested"
                 return None
+            if result and result.get("finalized") and self.recording_state == "idle":
+                self._check_finalized_handles()
             return result
+
+    def _check_finalized_handles(self):
+        """Budget handles retained by Media Foundation across writer lifetimes."""
+        proc = self._proc
+        if os.name != "nt" or self.recording_backend != "media_foundation" or proc is None or self.recording:
+            return
+        # Use our Popen process handle; never reopen a PID or sample another app.
+        handle = getattr(proc, "_handle", None)
+        if handle is None:
+            return
+        count = ctypes.c_uint32()
+        if not ctypes.windll.kernel32.GetProcessHandleCount(ctypes.c_void_p(int(handle)), ctypes.byref(count)):
+            return
+        if self._first_finalized_handle_count is None:
+            self._first_finalized_handle_count = count.value
+        elif count.value - self._first_finalized_handle_count >= _IDLE_HANDLE_GROWTH_LIMIT:
+            # The capture owner consumes this only after the whole match ends.
+            # A finalized segment may still be followed by in-match recovery.
+            self.resource_restart_pending = True
 
     def _start_direct_recording(
         self,
@@ -763,9 +854,12 @@ class RustRecorder:
         """Tell the Rust binary to save a full-resolution screenshot. Waits for confirmation."""
         if not self.is_running:
             return False
-        self._screenshot_confirmed = threading.Event()
-        self._send_command({"cmd": "screenshot", "path": path})
-        confirmed = self._screenshot_confirmed.wait(timeout=timeout)
+        with self._screenshot_lock:
+            self._screenshot_confirmed = threading.Event()
+            self._pending_screenshot = path
+            self._send_command({"cmd": "screenshot", "path": path})
+            confirmed = self._screenshot_confirmed.wait(timeout=timeout)
+            self._pending_screenshot = None
         if not confirmed:
             print(f"[recorder] Screenshot confirmation timed out: {path}")
         return confirmed
@@ -775,9 +869,15 @@ class RustRecorder:
         with self._frame_lock:
             return self._latest_frame, self._frame_seq
 
-    def get_latest_regions(self) -> tuple[dict[str, bytes] | None, int]:
-        """Return ({region: jpeg_bytes}, sequence_number) for OCR detection."""
+    def get_latest_native_frame(self):
         with self._frame_lock:
+            return self._native_frame, self._native_frame_seq
+
+    def get_latest_regions(self, *, with_timestamp: bool = False):
+        """Return a single region packet, optionally including its acquisition time."""
+        with self._frame_lock:
+            if with_timestamp:
+                return self._latest_regions, self._regions_seq, self.regions_captured_at
             return self._latest_regions, self._regions_seq
 
     @staticmethod
@@ -787,21 +887,35 @@ class RustRecorder:
         Clear/re-check avoids losing an update that lands between the first
         sequence check and Event.clear().
         """
-        data, seq = getter()
-        if seq != last_seq:
-            return data, seq
-        event.clear()
-        data, seq = getter()
-        if seq != last_seq:
-            return data, seq
-        event.wait(timeout=timeout)
-        return getter()
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            packet = getter()
+            if packet[0] is not None and packet[1] != last_seq:
+                return packet
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return packet
+            event.clear()
+            packet = getter()
+            if packet[0] is not None and packet[1] != last_seq:
+                return packet
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return packet
+            # Empty initial/reset state may have a different sequence without
+            # containing a frame. Spurious wakes must consume the original
+            # timeout rather than turning the relay/OCR loops into busy polls.
+            event.wait(timeout=remaining)
 
     def wait_for_frame(self, last_seq: int, timeout: float = 1.0):
         return self._wait_for_update(self._frame_event, self.get_latest_frame, last_seq, timeout)
 
-    def wait_for_regions(self, last_seq: int, timeout: float = 1.0):
-        return self._wait_for_update(self._regions_event, self.get_latest_regions, last_seq, timeout)
+    def wait_for_native_frame(self, last_seq: int, timeout: float = 1.0):
+        return self._wait_for_update(self._frame_event, self.get_latest_native_frame, last_seq, timeout)
+
+    def wait_for_regions(self, last_seq: int, timeout: float = 1.0, *, with_timestamp: bool = False):
+        return self._wait_for_update(self._regions_event, lambda: self.get_latest_regions(
+            with_timestamp=with_timestamp), last_seq, timeout)
 
     def request_full_frame(self):
         """Ask the recorder for a fresh full preview frame on the next capture."""
@@ -812,6 +926,12 @@ class RustRecorder:
     def set_ocr_fast(self, enabled: bool):
         """Toggle fast direct OCR mode (after RUN_COMPLETE)."""
         self._send_command({"cmd": "ocr_fast", "enabled": enabled})
+
+    def set_detection_state(self, state: str):
+        self._send_command({"cmd": "detection_state", "state": state})
+
+    def set_stats_active(self, enabled: bool):
+        self._send_command({"cmd": "external_recording", "enabled": enabled})
 
     def _send_command(self, cmd: dict) -> bool:
         """Send a JSON command to the Rust binary via stdin."""
@@ -832,8 +952,10 @@ class RustRecorder:
         """Read JSON events from Rust binary's stdout."""
         try:
             for raw_line in proc.stdout:
-                if not self._running:
-                    break
+                if not self._running or self._proc is not proc:
+                    # The producer can still be flushing queued JPEG events.
+                    # Keep its pipe flowing until EOF without applying stale data.
+                    continue
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line:
                     continue
@@ -854,9 +976,10 @@ class RustRecorder:
             if self._proc is proc:
                 self._running = False
                 self.window_name = None
+                self.wgc_delivery_cap_fps = self.wgc_delivery_mode = None
                 self.width = 0
                 self.height = 0
-                if self.recording or self.recording_state in ("starting", "stopping"):
+                if self.recording or self.recording_state in ("starting", "stopping", "interrupted"):
                     self.recording = False
                     self.recording_state = "failed"
                     self.last_error = self.last_error or "Recorder process exited during recording"
@@ -882,16 +1005,55 @@ class RustRecorder:
         """Process an event from the Rust binary."""
         evt_type = event.get("event")
 
-        if evt_type == "ready":
+        if evt_type == "capture_rate":
+            self.wgc_delivery_cap_fps = event.get("fps")
+            self.wgc_delivery_mode = event.get("mode")
+        elif evt_type == "ready":
             self.window_name = event.get("window")
             self.width = event.get("width", 0)
             self.height = event.get("height", 0)
+            self.geometry = {"width": self.width, "height": self.height, "captured_at": event.get("captured_at")}
+            with self._frame_lock:
+                self.ready_received_at = time.monotonic()
+                self.last_payload_received_at = None
             print(f"[recorder] Ready: {self.window_name} ({self.width}x{self.height})")
+
+        elif evt_type == "geometry_changed":
+            try:
+                captured_at = self._event_capture_time(event, time.monotonic())
+            except (TypeError, ValueError):
+                return
+            with self._frame_lock:
+                if self._geometry_captured_at_floor is not None and captured_at < self._geometry_captured_at_floor:
+                    return
+                self._geometry_captured_at_floor = captured_at
+                self.width = int(event["width"])
+                self.height = int(event["height"])
+                self.geometry = {"width": self.width, "height": self.height, "captured_at": captured_at}
+            self._direct_output_idx = None
+
+        elif evt_type == "recording_interrupted":
+            if self.recording_path and event.get("path") != self.recording_path:
+                return
+            self.recording = False
+            self.recording_state = "interrupted"
+            self.recording_interrupted_reason = event.get("reason", "Capture geometry changed")
+            self.recording_interrupted_recoverable = bool(event.get("recoverable", False))
+            self._recording_transition.clear()
 
         elif evt_type == "recording_started":
             self.recording = True
             self.recording_state = "recording"
             self.recording_path = event.get("path")
+            self.recording_started_at = float(event.get("started_at", time.monotonic()))
+            self.recording_geometry = {
+                "width": event.get("width", self.width),
+                "height": event.get("height", self.height),
+                "output_width": event.get("output_width", self.width),
+                "output_height": event.get("output_height", self.height),
+            }
+            self.recording_interrupted_reason = None
+            self.recording_interrupted_recoverable = False
             self.last_error = None
             self.recording_last_progress_at = time.monotonic()
             self._recording_transition.set()
@@ -936,8 +1098,10 @@ class RustRecorder:
             self.recording_last_progress_at = now
 
         elif evt_type == "recording_stopped":
-            self.recording = False
             path = event.get("path", "")
+            if self.recording_path and path != self.recording_path:
+                return
+            self.recording = False
             duration = event.get("duration", 0)
             frames = event.get("frames", 0)
             captured = event.get("captured_frames", frames)
@@ -955,7 +1119,18 @@ class RustRecorder:
                 "finalized": finalized,
                 "error": final_error,
                 "fps": fps,
+                "started_at": event.get("started_at", self.recording_started_at),
+                "geometry": {
+                    "width": event.get("width", self.recording_geometry.get("width")),
+                    "height": event.get("height", self.recording_geometry.get("height")),
+                    "output_width": event.get("output_width", self.recording_geometry.get("output_width")),
+                    "output_height": event.get("output_height", self.recording_geometry.get("output_height")),
+                },
+                "interrupted_reason": event.get("interrupted_reason", self.recording_interrupted_reason),
+                "recoverable": bool(event.get("recoverable", self.recording_interrupted_recoverable)),
             }
+            if event.get("interrupted_reason"):
+                self.recording_interrupted_reason = event["interrupted_reason"]
             if final_error:
                 self.last_error = str(final_error)
             elif finalized:
@@ -975,10 +1150,24 @@ class RustRecorder:
             b64 = event.get("jpeg_base64", "")
             if b64:
                 try:
-                    jpeg_bytes = base64.b64decode(b64)
+                    jpeg_bytes = base64.b64decode(b64, validate=True)
+                    if not jpeg_bytes:
+                        return
+                    received_at = time.monotonic()
+                    captured_at = self._event_capture_time(event, received_at)
                     with self._frame_lock:
+                        if self._payload_is_stale(captured_at, self._last_frame_captured_at):
+                            return
                         self._latest_frame = jpeg_bytes
                         self._frame_seq += 1
+                        self.frame_captured_at = captured_at
+                        self._last_frame_captured_at = captured_at
+                        self.last_payload_received_at = received_at
+                        self.frame_geometry = {"width": event.get("width"), "height": event.get("height")}
+                        if event.get("full_resolution") and event.get("requested", True):
+                            self._native_frame = jpeg_bytes
+                            self._native_frame_seq += 1
+                            self.native_frame_captured_at = self.frame_captured_at
                     self._frame_event.set()
                 except Exception as e:
                     print(f"[recorder] Frame decode error: {e}")
@@ -990,18 +1179,28 @@ class RustRecorder:
                 for key in ("hud", "lobby", "crew", "deploy", "endgame", "killfeed"):
                     b64 = event.get(key) or ""
                     if b64:
-                        regions[key] = base64.b64decode(b64)
+                        decoded = base64.b64decode(b64, validate=True)
+                        if decoded:
+                            regions[key] = decoded
                 if regions:
+                    received_at = time.monotonic()
+                    captured_at = self._event_capture_time(event, received_at)
                     with self._frame_lock:
+                        if self._payload_is_stale(captured_at, self._last_regions_captured_at):
+                            return
                         self._latest_regions = regions
                         self._regions_seq += 1
+                        self.regions_captured_at = captured_at
+                        self._last_regions_captured_at = captured_at
+                        self.last_payload_received_at = received_at
+                        self.regions_geometry = {"width": event.get("width"), "height": event.get("height")}
                     self._regions_event.set()
             except Exception as e:
                 print(f"[recorder] Region decode error: {e}")
 
         elif evt_type == "screenshot_saved":
             print(f"[recorder] Screenshot saved: {event.get('path')}")
-            if hasattr(self, '_screenshot_confirmed'):
+            if event.get("path") == self._pending_screenshot and hasattr(self, '_screenshot_confirmed'):
                 self._screenshot_confirmed.set()
 
         elif evt_type == "error":
@@ -1010,6 +1209,18 @@ class RustRecorder:
             print(f"[recorder] Error: {msg}")
             if self.on_error:
                 self.on_error(msg)
+
+    @staticmethod
+    def _event_capture_time(event: dict, received_at: float) -> float:
+        timestamp = event.get("captured_at")
+        captured_at = float(received_at if timestamp is None else timestamp)
+        if not math.isfinite(captured_at):
+            raise ValueError("Capture timestamp is not finite")
+        return captured_at
+
+    def _payload_is_stale(self, captured_at: float, stream_timestamp: float | None) -> bool:
+        return ((stream_timestamp is not None and captured_at < stream_timestamp)
+                or (self._geometry_captured_at_floor is not None and captured_at < self._geometry_captured_at_floor))
 
     def _reset_recording_metrics(self):
         self.recording_duration = 0.0

@@ -2,7 +2,7 @@
 
 A local-first desktop companion for **Marathon** (Bungie, 2026). Play your runs, stats appear automatically.
 
-Records your gameplay with a zero-copy GPU capture engine, then uses AI to extract stats, identify your shell, grade your performance, write narrative run reports, generate highlight clips, and power a tactical advisor. No manual data entry, no accounts, no cloud.
+Captures run screenshots or records gameplay with a GPU capture engine, then extracts stats, grades performance, writes run reports, generates highlight clips, and powers a tactical advisor. Uncertain readings retain their evidence for review and correction. The default local processor works offline.
 
 ---
 
@@ -43,7 +43,7 @@ Expand any run for the full breakdown — squad, weapons, inventory value change
 
 Two sections, **Shells** and **Runners**, both ranked by weighted performance score.
 
-**Shells** — all 7 Marathon character classes. Per-shell stats: runs, survival rate, K/D, avg loot, combat breakdown, economy.
+**Shells** shows the roster from the active Marathon detection profile alongside shells in your run history. Select a shell to see its recorded runs, survival rate, K/D, loot and combat totals. An em dash marks a stat with no readings. Sentinel joined the game on June 2, 2026. The bundled profile also includes Bishop, scheduled for December 8, 2026 with Symbiosis. [Sentinel launch](https://press.bungie.com/Marathon-Season-2-is-live-now) · [Bishop announcement](https://www.bungie.net/7/en/News/Article/symbiosis_open_play_week_crew_up)
 
 **Runners** — your top 7 squad mates. Per-mate stats show how your survival rate and loot change when you play together.
 
@@ -87,10 +87,69 @@ A lightweight, always-on-top **HUD overlay** mirrors capture status while you pl
 
 ## SYS.CONFIG
 
+**STATS ONLY** captures result screenshots without recording video or audio.
+Choose **LOW** resource mode to share one background worker across scorecards,
+highlight analysis and previews. Queued scorecards get priority before a new
+highlight job starts. LOW also selects the full-game processing guard. Worker
+changes take effect after restarting the app.
+For supported background video decoding on a multi-GPU Windows PC, **BALANCED**
+requests the high-performance adapter unless Windows has a saved graphics
+preference for RunLog or its media tools. **LOW** initially uses the Windows default.
+In **LOW**, **BACKGROUND VIDEO DECODER → INTEGRATED GPU** restricts supported
+video analysis to an integrated GPU identified by Windows. RunLog uses the CPU
+if that GPU or its decoder becomes unavailable, or a Windows graphics setting
+requests high performance or a specific adapter. This choice applies to new
+background media jobs. On supported Radeon HEVC recordings, RunLog reads the
+frames needed for HUD analysis and scrub previews together. The clip thumbnail
+cache can use up to 512 MiB of temporary disk space during that analysis and is
+released when the job ends. If space is tight, RunLog builds previews directly
+from the saved clips.
+With **PROCESSING GUARD → RUN ONLY**, a background scorecard job keeps its
+completed readings and waits during the match. A Windows OCR call can finish
+before it pauses. In LOW mode with a supported Tesseract 5 installation,
+RunLog stops its Tesseract helper and retries the interrupted crop after capture
+ends. Highlight analysis also pauses between samples. If FFmpeg is
+extracting scorecard frames, cutting a clip, or making a preview, RunLog stops
+the current operation and retries it after the match. Completed batches and
+finished clips stay with the job.
+**FULL GAME** waits until Marathon closes. DETECT.EXE shows which job is
+paused. Restarting RunLog retries unfinished jobs from saved evidence.
+Queued scorecards share one model process if they need the heavier offline
+number reader. RunLog releases that process at a guarded match start or when
+the scorecard queue drains. LOW mode uses the lighter readers.
+Both guards keep live detection running so RunLog can recognize the end of the
+match and save the scorecard. In video mode, recording also continues at the
+configured resolution, frame rate and bitrate.
+Set **PLAYER TAG** to your full gamertag so multi-player result panels can be
+associated with your own column.
+
+Result fields retain their supporting screenshot and recognized text. Expand a
+run to review uncertain values or correct them. Explicit zero and unreadable
+values remain distinct, and saved corrections survive reprocessing.
+When screenshots disagree, open the field and select a reading to inspect its
+crop before saving a correction. Identical screenshot files count once.
+
+Local shell identification checks for a labeled shell name in captured text.
+If the shell remains unknown or a reading is wrong, expand the run in
+**RUN.LOG** and select **CHANGE SHELL**. The correction updates the run and
+its shell statistics.
+
+**DETECTION PROFILE** imports validated Marathon layout and label updates from
+JSON and can restore the previous profile. The same profile supplies the native
+capture regions and the DETECT.EXE diagnostic overlays. Full-frame label matching
+can recover moved or scaled result panels. Unrecognized or conflicting fields
+remain available for review.
+
+If lifecycle controls move outside the normal regions, a bounded full-frame
+Windows OCR pass can locate exact anchors with supporting menu/report context.
+It uses fresh cached previews, runs at most once every ten seconds, and does not
+infer deployment from a map name in a news card. Profile aliases still need an
+update when the game's wording changes.
+
 Everything tunable in one place. Sections:
 
 - **REC.CONFIG** — encoder (HEVC/H.264), bitrate, FPS, resolution (native/1440p/1080p/720p), game-audio capture on/off
-- **PROC.CONFIG** — Phase 1/2 concurrency, auto-process toggles, game-impact guard, and Electron UI GPU toggle (hardware acceleration on by default; restart required to change)
+- **PROC.CONFIG** — Phase 1/2 concurrency, auto-process toggles, game-impact guard, and hardware acceleration for the dashboard and supported video scans. Restart RunLog to apply dashboard and worker-count changes.
 - **STOR.CONFIG** — move recordings, clips, and screenshots to any folder with one-click migration
 - **PROC.MODE** — ALPHA (local, free, offline), HYBRID (local-first with Claude fallback), or CLAUDE (API/CLI only)
 - **HUD.OVERLAY** — on/off, corner, size, opacity, live preview
@@ -101,27 +160,32 @@ Everything tunable in one place. Sections:
 ## Under the Hood
 
 ### Capture Engine
-- **Rust binary** (`runlog-recorder.exe`) — Windows Graphics Capture API, zero-copy GPU pipeline
-- **MediaFoundation encoding** — hardware HEVC/H.264, configurable up to 60fps / native 4K (defaults to 1440p30 for a low-overhead OCR + clip-review workflow; change in SYS.CONFIG → REC.CONFIG)
-- **Privacy-safe** — captures only the Marathon window, never the desktop
-- **Game-only audio** — optional WASAPI *per-process* loopback records Marathon's audio (not Discord, music, or notifications), muxed into the recording as AAC in the processing lane; falls back to whole-system loopback if per-process capture is unavailable, and toggles off entirely in SYS.CONFIG → REC.CONFIG
-- **OCR state machine** — scan regions detect deployment (start), RUN_COMPLETE (timestamp), and lobby (stop)
-- **Zero-stall detection** — scan regions are cropped recorder-side and shipped as tiny JPEGs via async double-buffered staging textures; no synchronous GPU readbacks and no full-frame processing while you play
+- **Rust binary** (`runlog-recorder.exe`) — Windows Graphics Capture API with GPU-based video encoding
+- **MediaFoundation encoding** — GPU HEVC/H.264, configurable up to 60fps / native 4K. Defaults are 1440p30; 720p30 and STATS ONLY reduce capture work. Actual overhead depends on the system.
+- **Window capture by default** — Windows Graphics Capture targets Marathon. Experimental desktop capture requires an explicit developer opt-in.
+- **Game-only audio** — optional WASAPI per-process loopback records Marathon on the video clock. Where Windows omits the audio device position, RunLog uses consecutive packet timestamps to preserve silent gaps when the game stops and restarts its audio stream. If process capture is unavailable, RunLog shows a warning and keeps audio off.
+- **Match boundaries** — RunLog can recognize a loading card by its map name and access labels even if it missed READY UP. A confirmed next loading card can close the previous results capture and start a separate recording.
+- If a static loading card stops delivering frames after a recording request, the recorder refreshes its capture of the same Marathon window once. The new recording begins with a newly acquired frame.
+- **Capture cadence** — on Windows versions that support changing the capture interval, menus and stats-only tracking request at most 5 frames per second. Native video recording requests its configured rate. DETECT.EXE shows the capture limit separately from measured capture and encoder FPS.
+- **Async detection** — the recorder retains an owned GPU snapshot; a bounded worker reads and crops it independently of future capture callbacks. Initial and resized windows receive a seed snapshot. Screenshots can complete on static scenes, and older queued images cannot replace newer geometry.
 - **Per-phase screenshots** — READY UP, RUN, DEPLOYING phases captured for shell/loadout identification
+- **Recovery** — size/device changes produce recoverable recording segments. Raw media and clock metadata remain available while a compatible review video is prepared.
+- **Backend ownership** — the capture backend can survive an interface crash and reconnect using a user-protected credential. Startup leaves an unresponsive running backend untouched; update shutdown verifies ownership and waits for capture finalization.
 
 ### Processing Modes
 runlog.exe ships with three interchangeable processors, swappable at any time in SYS.CONFIG:
 
-- **ALPHA (default)** — fully local. winocr for HUD/stats, template matching for map/weapons, a trained shell classifier for identity, rule-based grading, and audio-energy + kill-feed analysis for highlight detection. Free, offline, ~<2s per run.
-- **HYBRID** — runs ALPHA first, falls back to Claude for any fields the local pipeline can't resolve. Typical cost ~$0.01/run.
-- **CLAUDE** — full AI pipeline. Phase 1 fires parallel calls for map + loadout/identity, shell ID (reference-image matching against the 7 classes), and spawn coordinates, then a sequential call for kills, deaths, loot, weapons, and damage contributors. Phase 2 runs chain-of-thought video analysis for grade, narrative, and highlight timestamps.
+- **ALPHA (default)** — fully local. Windows OCR locates labels and values, with bounded numeric-reading fallbacks, rule-based grading, and audio/kill-feed hints for highlights. Unreadable values and unsupported shell classifications remain unconfirmed. Processing time depends on hardware and evidence.
+- An optional local Tesseract installation helps with difficult result-screen digits. This extra reading happens when extracting saved evidence. Live menu and deployment detection use Windows OCR.
+- **HYBRID** — runs ALPHA first and can use Claude for unresolved fields. API cost depends on the configured model and submitted evidence.
+- **CLAUDE** — API/CLI extraction with validated structured results. Video requests use bounded, timestamped image samples rather than uploading the whole MP4. Unsupported or conflicting values remain unconfirmed; model identifiers are configurable.
 
 ### Highlight Clips
-- Auto-generated from Phase 2 — every PvP kill, death, revive, and extraction clipped
-- Signal-guided — a live kill-feed OCR log and per-run audio-energy analysis pinpoint combat windows, so clips land on real fights and Phase 2 gets confirmed kill timestamps as ground truth
-- Chain-of-thought prompting reduces hallucinated clips
+- On Windows, guarded jobs can use the GPU video decoder for supported 8-bit H.264 and HEVC recordings. RunLog keeps the same HUD timestamps, thumbnail filters and JPEG quality. If acceleration is disabled or unavailable, the job uses software decoding.
+- Candidate clips generated in Phase 2 from supported combat and outcome evidence
+- Signal-guided — kill-feed OCR and game-audio energy provide timing hints; these are not ground-truth labels and can miss events
 - Custom clip editor with IN/OUT markers on any video
-- Stream copy from original footage — no re-encoding, instant cuts
+- Stream copy avoids re-encoding; cut boundaries depend on the source's keyframes
 - Sprite sheets for hover scrub preview on every clip
 
 ---
@@ -152,11 +216,15 @@ runlog.exe ships with three interchangeable processors, swappable at any time in
 ```
 1. Clone this repo
 2. Double-click install.bat
-3. Wait for it to finish (~5-10 minutes on first install)
+3. Wait for dependency preparation, build, and verification to finish
 4. Double-click the runlog.exe shortcut to launch
 ```
 
-The install script automatically checks for and installs all prerequisites (Python 3.12+, Node.js, FFmpeg, Rust), downloads all dependencies, builds the Rust recorder, and packages the app. No manual setup required.
+The compiled application includes a private Python runtime, CPU dependencies,
+FFmpeg/ffprobe, and offline English OCR models. It does not need a global Python
+installation. Building from source prepares private tools and requires Visual
+Studio C++ Build Tools plus a Windows SDK. The installer verifies a staged build
+and requests owned capture shutdown before replacing the previous application.
 
 ### Authentication
 
@@ -205,6 +273,11 @@ cd frontend && npm run dist
 # The command fails if app.asar is missing dist/index.html, its entry assets,
 # or the bundled runlog-recorder.exe.
 ```
+
+For development verification during gameplay, use hidden software rendering at
+5 FPS, one-thread test children, and sequential low-priority jobs. The prepared
+`frontend/scripts/stage-package-low-impact.ps1` stages on one logical CPU and
+preserves the existing release until verification and hidden functional QA pass.
 
 ---
 
