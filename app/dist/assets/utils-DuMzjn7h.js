@@ -1,0 +1,1 @@
+function e(e){return`${Math.floor(e/60)}:${Math.floor(e%60).toString().padStart(2,`0`)}`}function t(e){return e>=3600?`${Math.floor(e/3600)}h ${Math.floor(e%3600/60)}m`:`${Math.floor(e/60)}m ${Math.floor(e%60)}s`}export{e as n,t};
