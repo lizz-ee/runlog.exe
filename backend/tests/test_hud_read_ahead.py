@@ -76,8 +76,10 @@ class HUDReadAheadTests(unittest.TestCase):
                  patch.object(review_samples,"sampling_info",return_value=info), \
                  patch("app.alpha.sparse_decode.read_window",return_value=None), \
                  patch("app.api.settings_api.get_config_value",return_value="low"), \
+                 patch.object(review_samples.ReviewSamples, "_pack_grid", autospec=True) as pack_grid, \
                  patch.object(review_samples,"run_media", side_effect=decode):
                 events = detector.scan_video(str(video))
+            pack_grid.assert_called_once()
             self.assertEqual([(e["timestamp"],e["state"]) for e in events], [(0,"first"),(1,"second")])
             self.assertEqual(attempts, ["discarded","first","second"])
             self.assertFalse(list(folder.glob(".hud_frames_*")))
